@@ -124,6 +124,11 @@ if [ -f src/rpc/mudimodem ]; then
   ssh -o BatchMode=yes "root@$HOST" 'cat > /tmp/mm-backend.test.lua' < test/backend.test.lua
   ssh -o BatchMode=yes "root@$HOST" 'lua /tmp/mm-backend.test.lua; rc=$?; rm -f /tmp/mm-backend.test.lua; exit $rc' \
     || fail "backend test failed on-device"
+
+  echo "5b. get_radio fixtures (4.8 wrapped + 4.10.4 cell_info split; no modem writes)"
+  ssh -o BatchMode=yes "root@$HOST" 'cat > /tmp/mm-radio.test.lua' < test/backend-radio.test.lua
+  ssh -o BatchMode=yes "root@$HOST" 'MM_PLUGIN=/usr/lib/oui-httpd/rpc/mudimodem lua /tmp/mm-radio.test.lua; rc=$?; rm -f /tmp/mm-radio.test.lua; exit $rc' \
+    || fail "get_radio fixture test failed"
 fi
 
 # 6. Confirm-or-revert watchdog: isolation tests (dry, temp paths) + set_bands

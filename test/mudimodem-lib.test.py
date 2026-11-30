@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Hermetic tests for tools/mudimodem-lib. No network: a temp dir served via
 file:// URLs (curl reads file://), temp cache, model-guard bypassed."""
-import gzip, importlib.util, json, os, subprocess, sys, tempfile, unittest
+import gzip, importlib.util, json, os, subprocess, sys, tempfile, types, unittest
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 TOOL = os.path.join(ROOT, "tools", "mudimodem-lib")
@@ -138,6 +138,112 @@ class LibToolTest(unittest.TestCase):
         rc, r = run("refresh", self.url, self.cache,
                     extra_env={"MUDIMODEM_CURL": "/nonexistent-curl-xyz"})
         self.assertFalse(r["ok"]); self.assertIn("fetch failed", r["error"])
+
+    def _fallback(self):
+        path = os.path.join(self.tmp, "persist", "mudimodem", "at-library.json.gz")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        return path
+
+    def test_check_falls_back_when_www_cache_missing(self):
+        # FOTA drops /www. The persist copy is the revision the console is
+        # actually serving, so this must not come back as "unknown".
+        fallback = self._fallback()
+        write_cache(fallback, "abc123")
+        write_remote(self.url, "abc123")
+        rc, r = run("check", self.url, self.cache,
+                    extra_env={"MUDIMODEM_CACHE_FALLBACK": fallback})
+        self.assertTrue(r["checked"])
+        self.assertEqual(r["local_revision"], "abc123")
+        self.assertFalse(r["update_available"])
+
+    def test_check_fallback_still_reports_a_real_update(self):
+        fallback = self._fallback()
+        write_cache(fallback, "old111")
+        write_remote(self.url, "new222")
+        rc, r = run("check", self.url, self.cache,
+                    extra_env={"MUDIMODEM_CACHE_FALLBACK": fallback})
+        self.assertEqual(r["local_revision"], "old111")
+        self.assertTrue(r["update_available"])
+
+    def test_check_primary_wins_over_fallback(self):
+        fallback = self._fallback()
+        write_cache(self.cache, "primary1")
+        write_cache(fallback, "fallback9")
+        write_remote(self.url, "primary1")
+        rc, r = run("check", self.url, self.cache,
+                    extra_env={"MUDIMODEM_CACHE_FALLBACK": fallback})
+        self.assertEqual(r["local_revision"], "primary1")
+        self.assertFalse(r["update_available"])
+
+    def test_check_truncated_primary_uses_fallback(self):
+        fallback = self._fallback()
+        with open(self.cache, "wb") as f:
+            f.write(b"\x1f\x8b\x08\x00broken-not-a-real-gzip")
+        write_cache(fallback, "abc123")
+        write_remote(self.url, "abc123")
+        rc, r = run("check", self.url, self.cache,
+                    extra_env={"MUDIMODEM_CACHE_FALLBACK": fallback})
+        self.assertEqual(r["local_revision"], "abc123")
+        self.assertFalse(r["update_available"])
+
+    def test_custom_cache_does_not_read_an_unconfigured_fallback(self):
+        # MUDIMODEM_CACHE alone (every older test) must not consult some other
+        # file that happens to sit beside it.
+        fallback = self._fallback()
+        write_cache(fallback, "abc123")
+        write_remote(self.url, "new222")
+        rc, r = run("check", self.url, self.cache)
+        self.assertEqual(r["local_revision"], "unknown")
+        self.assertTrue(r["update_available"])
+
+    def test_refresh_writes_primary_and_fallback(self):
+        fallback = self._fallback()
+        write_remote(self.url, "fresh9", n=2)
+        rc, r = run("refresh", self.url, self.cache,
+                    extra_env={"MUDIMODEM_CACHE_FALLBACK": fallback})
+        self.assertEqual(rc, 0)
+        self.assertTrue(r["ok"])
+        for path in (self.cache, fallback):
+            with gzip.open(path) as f:
+                self.assertEqual(json.load(f)["revision"], "fresh9")
+        # The persist copy is what nginx serves; it has to be world-readable too.
+        mode = os.stat(fallback).st_mode & 0o777
+        self.assertEqual(mode & 0o044, 0o044, "fallback cache mode %o" % mode)
+
+
+def load_lib():
+    # The tool has no .py suffix, so the importlib file finder will not take it.
+    mod = types.ModuleType("mudimodem_lib")
+    mod.__file__ = TOOL
+    with open(TOOL) as f:
+        exec(compile(f.read(), TOOL, "exec"), mod.__dict__)
+    return mod
+
+
+class CacheTargetTest(unittest.TestCase):
+    def setUp(self):
+        self._cache = os.environ.pop("MUDIMODEM_CACHE", None)
+        self._fb = os.environ.pop("MUDIMODEM_CACHE_FALLBACK", None)
+        self.mod = load_lib()
+
+    def tearDown(self):
+        if self._cache is None:
+            os.environ.pop("MUDIMODEM_CACHE", None)
+        else:
+            os.environ["MUDIMODEM_CACHE"] = self._cache
+        if self._fb is None:
+            os.environ.pop("MUDIMODEM_CACHE_FALLBACK", None)
+        else:
+            os.environ["MUDIMODEM_CACHE_FALLBACK"] = self._fb
+
+    def test_router_default_includes_the_fota_persist_copy(self):
+        paths = self.mod.cache_targets()
+        self.assertEqual(paths[0], "/www/mudimodem/at-library.json.gz")
+        self.assertEqual(paths[1], "/usr/share/mudimodem/www/mudimodem/at-library.json.gz")
+
+    def test_empty_fallback_env_disables_it(self):
+        os.environ["MUDIMODEM_CACHE_FALLBACK"] = ""
+        self.assertEqual(self.mod.cache_targets(), ["/www/mudimodem/at-library.json.gz"])
 
 
 if __name__ == "__main__":
