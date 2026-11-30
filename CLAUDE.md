@@ -238,12 +238,40 @@ administering over. So changes are **confirm-or-revert**.
 
 Payoffs: survives nginx reload, and the same script is the **ssh-callable panic restore**.
 
-**Known-good full band lists** (from MudiUI §7 — the panic restore writes these):
-- SA: `AT+QNWPREFCFG="nr5g_band",2:5:7:12:13:14:25:26:29:30:38:41:48:66:70:71:77:78`
-- NSA: `AT+QNWPREFCFG="nsa_nr5g_band",2:5:7:12:14:25:26:30:38:41:48:66:71:77:78`
-- ✅ **These two lists are exactly the module-supported sets** (verified 2026-07-17 against
-  `cellular.modem info`, band-for-band). "Known-good" is a misnomer: it isn't a curated safe subset,
-  it's simply *everything the module supports*. Note that is **not** everything that *works* — see §5a.
+**Known-good = everything the module supports**, not a curated safe subset. "Known-good" is a
+misnomer: it is simply the module's own set. That is **not** everything that *works* — policy
+still narrows it (§5a).
+
+`mudimodem-revert panic` writes **SA, NSA, and LTE**. It does not hardcode the NA list
+(issue #11 — that list drops n1/n3/n20/n28 on an RG650V-EU). Resolution order:
+
+1. **Live** `ubus call cellular.modem info '{}'` → `.band` (`LTE` / `NR-SA` / `NR-NSA`).
+   Accepts firmware 4.8's wrapped `modems[]` (first entry; Lua `.modems[1]`) and 4.10's
+   flat object. A successful read is cached at `/etc/mudimodem/supported-bands`
+   (`/etc/mudimodem/` is already in `keep.d`, so the cache survives FOTA).
+2. **That cache**, when live info is unavailable.
+3. **Published list for the detected model** — `name` from the info blob, else `ATI`
+   (`RG650V-EU` / `RG650VEU` vs `RG650V-NA` / `RG650VNA`).
+4. **Last resort** — the NA lists below, with a **WARNING** in the revert log. This can
+   drop EU bands if the region could not be detected.
+
+Each band write must return `OK`, and the list is read back (order ignored) before
+`panic complete`. Any miss exits non-zero and does not log success. Confirm-or-revert of
+an experiment still writes the saved previous values and does not use this resolution.
+`mudimodem-revert bands` prints the resolved lists and sends no AT; the LCD n71 toggle
+uses it and refuses the lock when 71 is not in the module SA set.
+
+NA (RG650V-NA). SA and NSA verified 2026-07-17 against `cellular.modem info` on the
+maintainer's box. LTE is the GL-E5800NA published LTE-FDD+TDD set (the 19-band
+`lte_band` that box had configured: the 17-band policy plus B7 and B38):
+- SA: `2:5:7:12:13:14:25:26:29:30:38:41:48:66:70:71:77:78`
+- NSA: `2:5:7:12:14:25:26:30:38:41:48:66:71:77:78`
+- LTE: `2:4:5:7:12:13:14:17:25:26:29:30:38:41:42:43:48:66:71`
+
+EU (GL-E5800EU column on the GL product page — **not** verified on EU hardware; live
+info wins when the module answers). On that page NSA and SA are the same list:
+- SA/NSA: `1:3:5:7:8:20:26:28:38:40:41:75:77:78`
+- LTE: `1:3:5:7:8:20:28:32:38:40:41:42:43`
 
 ## 5a. ⭐ The three-layer band model (verified 2026-07-17 — the core domain insight)
 
@@ -828,7 +856,7 @@ MudiModem/
    `=4` baseline → `=1` → `=4` again, confirm `<CEFS_backup_cnt>` incremented.
    ❓ Unknown whether it even covers band config (it backs up the modem *file system*).
 3. **`AT+QNWPREFCFG="restore_band"`** — takes no argument ⇒ an **action**, not a query. **Do not run
-   it to look.** Likely a better panic path than our hardcoded list. Verify off the box's only link.
+   it to look.** Likely a better panic path than the published NA/EU fallback lists. Verify off the box's only link.
 4. **Band→frequency table** — MHz labels in the UI are *ours*; source from **3GPP TS 38.101-1 (NR) /
    36.101 (LTE)**, not memory. The whole spectrum-ordering design rests on them being right.
 5. **Is `policy_band` writable?** `policy_mode` exists (undocumented). If policy can be widened, §5a
@@ -870,3 +898,11 @@ MudiModem/
   (also what `tools/verify.sh` §15 runs on device). Not yet confirmed on hardware.
 - 🧹 `tools/verify.sh` still only checks the menu JSON *parses*; it should also assert
   `get_menu_list` returns it at `level:1` (§8 has the stub).
+- ✅ **Panic restore follows the module, not a hardcoded NA list (1.8.3, issue #11).**
+  `mudimodem-revert panic` restores SA, NSA, and LTE from `cellular.modem info`
+  (4.8 wrapped and 4.10 flat), then `/etc/mudimodem/supported-bands`, then the published
+  RG650V-NA or RG650V-EU list, and only then the NA list with a logged warning. Band
+  writes must return OK and read back before `panic complete`. The unmounted LCD n71
+  toggle uses `mudimodem-revert bands` and will not lock n71, or restore the NA lists,
+  on a module that does not support them. Not run on hardware: no device here, and a
+  live panic must not be fired from the tests.

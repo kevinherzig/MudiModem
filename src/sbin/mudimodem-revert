@@ -12,20 +12,43 @@
 #   boot-check         run from init at boot; if a pending revert survived a
 #                      reboot (file still present), restore now — the NV lock
 #                      would otherwise outlive the (dead) watchdog.
-#   panic [sub_id]     immediate restore to the known-good full band lists,
-#                      clear cell locks, and reset save_ctrl + mode_pref to
-#                      AUTO. ssh-callable when the web UI is down:
+#   panic [sub_id]     immediate restore to the module's full supported band
+#                      set (SA, NSA, and LTE), clear cell locks, and reset
+#                      save_ctrl + mode_pref to AUTO. ssh-callable when the
+#                      web UI is down:
 #                        ssh root@mudi /usr/sbin/mudimodem-revert panic
+#   bands              print the resolved lists and exit. No AT writes.
+#                      The LCD band toggle uses this so it does not hardcode NA.
+#
+# Panic resolution order (known-good = everything the module supports):
+#   1. live `ubus call cellular.modem info` .band (4.8 wrapped modems[1]
+#      and 4.10 flat). Cached to /etc/mudimodem/supported-bands on success
+#      (that directory is already in keep.d, so it survives FOTA).
+#   2. that cache, when live info is unavailable.
+#   3. published RG650V-NA or RG650V-EU lists, chosen from the info name or ATI.
+#   4. last resort: the NA lists, with a WARNING in the log. Those can drop
+#      EU bands (n1/n3/n20/n28) when the region could not be detected.
+# Panic does not log success unless every band write returned OK and the list
+# read back matches (order ignored). Exit status is non-zero otherwise.
+# Confirm-or-revert (watch / boot-check) still writes the saved previous
+# values and does not use this resolution.
 #
 # Safety:
 #   - State lives in /etc (survives reboot), never /tmp.
 #   - Band writes hit NV immediately (no commit step), so revert = write the
 #     previous list back.
-#   - Env overrides for testing (the isolation tests set all three):
-#       MUDIMODEM_DRY=1        log intended AT writes instead of running them
-#       MUDIMODEM_WINDOW=<s>   revert window (default 60)
-#       MUDIMODEM_PENDING=<f>  pending-state path (default /etc/mudimodem/pending)
-#       MUDIMODEM_LOG=<f>      log path
+#   - Env overrides for testing (isolation tests set these; DRY never calls
+#     a live modem — do not run `panic` against hardware from a test):
+#       MUDIMODEM_DRY=1           log intended AT writes; synthesize replies
+#       MUDIMODEM_WINDOW=<s>      revert window (default 60)
+#       MUDIMODEM_PENDING=<f>     pending-state path (default /etc/mudimodem/pending)
+#       MUDIMODEM_LOG=<f>         log path
+#       MUDIMODEM_BANDCACHE=<f>   supported-band cache
+#       MUDIMODEM_INFO_JSON=<f>   fixture instead of `ubus call cellular.modem info`
+#       MUDIMODEM_MODEL=<name>    force the model string (skip ATI)
+#       MUDIMODEM_ATI_FILE=<f>    fixture ATI text for model detection
+#       MUDIMODEM_AT_RESULT=ok|error|readback-mismatch|readback-reversed|lock-error
+#       MUDIMODEM_UBUS_SH=<f>     fake `ubus` for AT calls (prints JSON on stdout)
 
 set -u
 PENDING="${MUDIMODEM_PENDING:-/etc/mudimodem/pending}"
@@ -35,6 +58,26 @@ WINDOW="${MUDIMODEM_WINDOW:-60}"
 DRY="${MUDIMODEM_DRY:-0}"
 HIST_DIR="${MUDIMODEM_HIST:-/tmp/mudimodem}"
 STALE="${MUDIMODEM_STALE:-/etc/mudimodem/gl-stale}"
+BANDCACHE="${MUDIMODEM_BANDCACHE:-/etc/mudimodem/supported-bands}"
+
+# Remembered so a dry-mode readback can echo the list we just wrote.
+LAST_nr5g_band=""
+LAST_nsa_nr5g_band=""
+LAST_lte_band=""
+
+# Published module sets, used only when live info and the cache are unavailable.
+# NA SA/NSA match cellular.modem info on the maintainer's RG650V-NA (2026-07-17).
+# NA LTE is the GL-E5800NA published LTE-FDD+TDD set (the 19-band lte_band the
+# NA box had configured: policy's 17 plus B7 and B38).
+# EU is the GL-E5800EU column on https://www.gl-inet.com/products/gl-e5800
+# (not verified against an RG650V-EU module — live info wins when it answers).
+# On that page EU NSA and EU SA are the same list.
+NA_SA="2:5:7:12:13:14:25:26:29:30:38:41:48:66:70:71:77:78"
+NA_NSA="2:5:7:12:14:25:26:30:38:41:48:66:71:77:78"
+NA_LTE="2:4:5:7:12:13:14:17:25:26:29:30:38:41:42:43:48:66:71"
+EU_SA="1:3:5:7:8:20:26:28:38:40:41:75:77:78"
+EU_NSA="1:3:5:7:8:20:26:28:38:40:41:75:77:78"
+EU_LTE="1:3:5:7:8:20:28:32:38:40:41:42:43"
 
 # Append a "dog" event to the Tracking telemetry log when we auto-revert, so the
 # timeline shows the watchdog firing even with no browser open (spec §4.1).
@@ -45,28 +88,399 @@ append_event() {  # $1=kind $2=label $3=detail
     >> "$HIST_DIR/events.jsonl" 2>/dev/null
 }
 
-# Known-good = the full module-supported SA set (CLAUDE.md §5). Not a curated
-# safe subset — simply everything the module supports.
-KG_SA="2:5:7:12:13:14:25:26:29:30:38:41:48:66:70:71:77:78"
-
 log() { echo "$(date '+%F %T') [$$] $*" >> "$LOG" 2>/dev/null; }
 
-# Run one AT command. Inner quotes are JSON-escaped (CLAUDE.md §8), else ubus
-# silently returns empty/ERROR.
-at() {  # $1 = AT command, $2 = sub_id
-  esc=$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')
-  json=$(printf '{"cmd":"%s","timeout":10,"sub_id":%s}' "$esc" "$2")
-  if [ "$DRY" = "1" ]; then
-    log "DRY at: $json"
+# Colon-sorted unique positive band numbers. "0" (the modem's empty list) drops out.
+canon() {
+  printf '%s\n' "$1" | tr ',' '\n' | tr ':' '\n' | sed '/^$/d; /^0$/d; /[^0-9]/d' | sort -n | uniq | awk '
+    NR == 1 { s = $0; next }
+    { s = s ":" $0 }
+    END { printf "%s", s }
+  '
+}
+
+region_of() {
+  u=$(printf '%s' "$1" | tr 'a-z' 'A-Z')
+  case "$u" in
+    *RG650V-EU*|*RG650VEU*|*E5800EU*) printf 'EU' ;;
+    *RG650V-NA*|*RG650VNA*|*E5800NA*) printf 'NA' ;;
+    *) printf '' ;;
+  esac
+}
+
+apply_published() {  # $1 = EU|NA
+  case "$1" in
+    EU) KG_SA=$EU_SA; KG_NSA=$EU_NSA; KG_LTE=$EU_LTE ;;
+    *)  KG_SA=$NA_SA; KG_NSA=$NA_NSA; KG_LTE=$NA_LTE ;;
+  esac
+}
+
+safe_name() {
+  printf '%s' "$1" | grep -q '^[A-Za-z0-9._+-][A-Za-z0-9._+-]*$' && printf '%s' "$1"
+}
+
+# --- cellular.modem info -------------------------------------------------------
+# First "band" object. Works for 4.8 {"modems":[{...,"band":{...}}]} (Lua
+# .modems[1] is that first element) and for 4.10's flat {"band":{...}}.
+# Band values are arrays of numbers, so the first "}" closes the object.
+
+json_band_body() {
+  printf '%s' "$1" | awk '
+    {
+      key = "\"band\":{"
+      i = index($0, key)
+      if (i == 0) exit 1
+      s = substr($0, i + length(key))
+      j = index(s, "}")
+      if (j == 0) exit 1
+      printf "%s", substr(s, 1, j - 1)
+    }
+  '
+}
+
+json_string_value() {  # $1 compact json, $2 key → first string value
+  printf '%s' "$1" | awk -v key="\"${2}\":\"" '
+    {
+      i = index($0, key)
+      if (i == 0) exit 0
+      s = substr($0, i + length(key))
+      j = index(s, "\"")
+      if (j == 0) exit 0
+      printf "%s", substr(s, 1, j - 1)
+    }
+  '
+}
+
+json_array() {  # $1 band body, $2 key (NR-SA|NR-NSA|LTE) → raw "2,5,71" or fail
+  printf '%s' "$1" | awk -v key="\"${2}\":[" '
+    {
+      i = index($0, key)
+      if (i == 0) exit 1
+      s = substr($0, i + length(key))
+      j = index(s, "]")
+      if (j == 0) exit 1
+      printf "%s", substr(s, 1, j - 1)
+    }
+  '
+}
+
+parse_info() {
+  PARSED_OK=0
+  PARSED_SA=""
+  PARSED_NSA=""
+  PARSED_LTE=""
+  PARSED_NAME=""
+  compact=$(printf '%s' "$1" | tr -d '[:space:]')
+  [ -n "$compact" ] || return 1
+  PARSED_NAME=$(json_string_value "$compact" name)
+  body=$(json_band_body "$compact") || return 1
+  PARSED_SA=$(json_array "$body" NR-SA || true)
+  PARSED_NSA=$(json_array "$body" NR-NSA || true)
+  PARSED_LTE=$(json_array "$body" LTE || true)
+  PARSED_SA=$(canon "$PARSED_SA")
+  PARSED_NSA=$(canon "$PARSED_NSA")
+  PARSED_LTE=$(canon "$PARSED_LTE")
+  if [ -n "${PARSED_SA}${PARSED_NSA}${PARSED_LTE}" ]; then
+    PARSED_OK=1
     return 0
   fi
-  ubus call modem.CPU.AT get_result_AT "$json" >> "$LOG" 2>&1
+  return 1
+}
+
+fetch_info_json() {
+  if [ -n "${MUDIMODEM_INFO_JSON:-}" ]; then
+    [ -f "$MUDIMODEM_INFO_JSON" ] || return 1
+    cat "$MUDIMODEM_INFO_JSON"
+    return 0
+  fi
+  # DRY is the isolation-test switch. Never call the live modem from it.
+  if [ "$DRY" = "1" ]; then
+    return 1
+  fi
+  ubus call cellular.modem info '{}' 2>>"$LOG" || return 1
+}
+
+write_band_cache() {
+  dir=$(dirname "$BANDCACHE")
+  mkdir -p "$dir" 2>/dev/null || return 0
+  tmp="$BANDCACHE.tmp.$$"
+  {
+    printf 'NAME=%s\n' "$(safe_name "$KG_NAME")"
+    printf 'SA=%s\n' "$KG_SA"
+    printf 'NSA=%s\n' "$KG_NSA"
+    printf 'LTE=%s\n' "$KG_LTE"
+  } > "$tmp" 2>/dev/null && mv "$tmp" "$BANDCACHE" 2>/dev/null || rm -f "$tmp"
+}
+
+read_band_cache() {
+  [ -f "$BANDCACHE" ] || return 1
+  c_name=""; c_sa=""; c_nsa=""; c_lte=""
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      NAME=*) c_name=${line#NAME=} ;;
+      SA=*)   c_sa=${line#SA=} ;;
+      NSA=*)  c_nsa=${line#NSA=} ;;
+      LTE=*)  c_lte=${line#LTE=} ;;
+    esac
+  done < "$BANDCACHE"
+  c_name=$(printf '%s' "$c_name" | tr -d '\r"')
+  c_sa=$(printf '%s' "$c_sa" | tr -d '\r"')
+  c_nsa=$(printf '%s' "$c_nsa" | tr -d '\r"')
+  c_lte=$(printf '%s' "$c_lte" | tr -d '\r"')
+  printf '%s' "$c_sa"  | grep -q '^[0-9:]*$' || return 1
+  printf '%s' "$c_nsa" | grep -q '^[0-9:]*$' || return 1
+  printf '%s' "$c_lte" | grep -q '^[0-9:]*$' || return 1
+  c_sa=$(canon "$c_sa")
+  c_nsa=$(canon "$c_nsa")
+  c_lte=$(canon "$c_lte")
+  [ -n "${c_sa}${c_nsa}${c_lte}" ] || return 1
+  KG_SA=$c_sa
+  KG_NSA=$c_nsa
+  KG_LTE=$c_lte
+  if printf '%s' "$c_name" | grep -q '^[A-Za-z0-9._+-][A-Za-z0-9._+-]*$'; then
+    KG_NAME=$c_name
+  fi
+  return 0
+}
+
+# --- AT channel ----------------------------------------------------------------
+
+# Unescape ubus's {"data":"..."} payload into the modem's text. Plain text
+# (dry-mode synthesize) is returned unchanged. Slurp first: ubus pretty-prints,
+# and a per-line scan would echo the braces around the data field.
+extract_at_text() {
+  printf '%s' "$1" | awk '
+    { s = s $0 "\n" }
+    END {
+      k = "\"data\""
+      i = index(s, k)
+      if (i == 0) { printf "%s", s; exit 0 }
+      s = substr(s, i + length(k))
+      sub(/^[[:space:]]*:[[:space:]]*/, "", s)
+      if (substr(s, 1, 1) != "\"") { printf "%s", s; exit 0 }
+      s = substr(s, 2)
+      out = ""
+      while (length(s) > 0) {
+        c = substr(s, 1, 1)
+        if (c == "\\") {
+          e = substr(s, 2, 1)
+          if (e == "n") out = out "\n"
+          else if (e == "r") out = out "\r"
+          else if (e == "t") out = out "\t"
+          else if (e == "\\") out = out "\\"
+          else if (e == "\"") out = out "\""
+          else out = out e
+          s = substr(s, 3)
+        } else if (c == "\"") {
+          break
+        } else {
+          out = out c
+          s = substr(s, 2)
+        }
+      }
+      printf "%s", out
+    }
+  '
+}
+
+response_ok() {
+  # Quectel puts OK on its own line. ERROR anywhere (including +CME ERROR) fails
+  # the command. grep -x avoids needing grep -E, which not every BusyBox has.
+  text=$(printf '%s' "$1" | tr -d '\r')
+  printf '%s\n' "$text" | grep -q 'ERROR' && return 1
+  printf '%s\n' "$text" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -x 'OK' >/dev/null
+}
+
+extract_pref() {  # $1 text, $2 param → colon list
+  printf '%s\n' "$1" | tr -d '\r' | sed -n "s/.*\"$2\",\\([0-9:][0-9:]*\\).*/\\1/p" | head -n 1
+}
+
+one_line() {
+  printf '%s' "$1" | tr '\r\n' '  ' | cut -c 1-120
+}
+
+_synth_query() {  # $1 param, $2 list we wrote
+  param=$1
+  list=$2
+  mode=${MUDIMODEM_AT_RESULT:-ok}
+  if [ "$mode" = "readback-error" ]; then
+    printf '\nERROR\n'
+    return
+  fi
+  if [ "$mode" = "readback-mismatch" ]; then
+    list=71
+  elif [ "$mode" = "readback-reversed" ]; then
+    list=$(printf '%s' "$list" | awk -F: '{ for (i = NF; i >= 1; i--) printf "%s%s", $i, (i > 1 ? ":" : "") }')
+  fi
+  printf '\n+QNWPREFCFG: "%s",%s\n\nOK\n' "$param" "$list"
+}
+
+synthesize_response() {  # $1 AT command
+  cmd=$1
+  mode=${MUDIMODEM_AT_RESULT:-ok}
+  if [ "$mode" = "error" ]; then
+    printf '\nERROR\n'
+    return
+  fi
+  case "$cmd" in
+    'AT+QNWPREFCFG="nr5g_band",'*)
+      printf '\nOK\n' ;;
+    'AT+QNWPREFCFG="nr5g_band"')
+      _synth_query nr5g_band "$LAST_nr5g_band" ;;
+    'AT+QNWPREFCFG="nsa_nr5g_band",'*)
+      printf '\nOK\n' ;;
+    'AT+QNWPREFCFG="nsa_nr5g_band"')
+      _synth_query nsa_nr5g_band "$LAST_nsa_nr5g_band" ;;
+    'AT+QNWPREFCFG="lte_band",'*)
+      printf '\nOK\n' ;;
+    'AT+QNWPREFCFG="lte_band"')
+      _synth_query lte_band "$LAST_lte_band" ;;
+    'AT+QNWLOCK='*|'AT+QNWPREFCFG="mode_pref",'*|'AT+QNWPREFCFG="nr5g_disable_mode",'*)
+      if [ "$mode" = "lock-error" ]; then printf '\nERROR\n'; else printf '\nOK\n'; fi ;;
+    *)
+      printf '\nOK\n' ;;
+  esac
+}
+
+# Run one AT command. Prints the modem text. Inner quotes are JSON-escaped
+# (CLAUDE.md §8), else ubus silently returns empty/ERROR.
+at_exchange() {  # $1 = AT command, $2 = sub_id
+  esc=$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')
+  json=$(printf '{"cmd":"%s","timeout":10,"sub_id":%s}' "$esc" "$2")
+  if [ -n "${MUDIMODEM_UBUS_SH:-}" ]; then
+    log "DRY at: $json"
+    raw=$(sh "$MUDIMODEM_UBUS_SH" modem.CPU.AT get_result_AT "$json" 2>>"$LOG" || true)
+    printf '%s\n' "$raw" >> "$LOG" 2>/dev/null
+    extract_at_text "$raw"
+    return 0
+  fi
+  if [ "$DRY" = "1" ]; then
+    log "DRY at: $json"
+    synthesize_response "$1"
+    return 0
+  fi
+  raw=$(ubus call modem.CPU.AT get_result_AT "$json" 2>>"$LOG" || true)
+  printf '%s\n' "$raw" >> "$LOG" 2>/dev/null
+  extract_at_text "$raw"
+}
+
+# Write-only, status ignored. watch/boot-check use this so an experiment
+# revert stays exactly "write the saved list back".
+at() {  # $1 = AT command, $2 = sub_id
+  at_exchange "$1" "$2" >/dev/null || return 1
 }
 
 set_band() {  # $1 = param (e.g. nr5g_band), $2 = colon list, $3 = sub_id
   [ -n "$2" ] || return 0
   log "restore $1 -> $2 (sub_id $3)"
   at "AT+QNWPREFCFG=\"$1\",$2" "$3"
+}
+
+at_must_ok() {  # $1 cmd, $2 sub_id
+  resp=$(at_exchange "$1" "$2") || {
+    log "AT write failed: $1 (no response)"
+    return 1
+  }
+  if ! response_ok "$resp"; then
+    log "AT write failed: $1 (no OK) [$(one_line "$resp")]"
+    return 1
+  fi
+  return 0
+}
+
+# Panic band write: OK on the set, then the query must echo the same numbers.
+restore_one() {  # $1 param, $2 colon list, $3 sub_id
+  if [ -z "$2" ]; then
+    log "skip $1 (empty module-supported set)"
+    return 0
+  fi
+  case "$1" in
+    nr5g_band)     LAST_nr5g_band=$2 ;;
+    nsa_nr5g_band) LAST_nsa_nr5g_band=$2 ;;
+    lte_band)      LAST_lte_band=$2 ;;
+  esac
+  log "restore $1 -> $2 (sub_id $3)"
+  if ! at_must_ok "AT+QNWPREFCFG=\"$1\",$2" "$3"; then
+    return 1
+  fi
+  qresp=$(at_exchange "AT+QNWPREFCFG=\"$1\"" "$3") || {
+    log "AT readback failed: $1 (no response)"
+    return 1
+  }
+  if ! response_ok "$qresp"; then
+    log "AT readback failed: $1 (no OK) [$(one_line "$qresp")]"
+    return 1
+  fi
+  got=$(extract_pref "$qresp" "$1")
+  want=$(canon "$2")
+  gotc=$(canon "$got")
+  if [ "$gotc" != "$want" ]; then
+    log "AT readback mismatch: $1 wanted $want got ${gotc:-<empty>}"
+    return 1
+  fi
+  log "readback $1 ok $gotc"
+  return 0
+}
+
+detect_model_ati() {
+  # Dry runs must not query a live modem. A fake ubus (tests) is allowed.
+  if [ "$DRY" = "1" ] && [ -z "${MUDIMODEM_UBUS_SH:-}" ]; then
+    return 0
+  fi
+  resp=$(at_exchange "ATI" "1") || return 0
+  printf '%s' "$resp"
+}
+
+resolve_known_good() {
+  KG_SA=""; KG_NSA=""; KG_LTE=""; KG_SOURCE=""; KG_NAME=""
+  PARSED_OK=0; PARSED_NAME=""; PARSED_SA=""; PARSED_NSA=""; PARSED_LTE=""
+  json=$(fetch_info_json) || json=""
+  if [ -n "$json" ]; then
+    parse_info "$json" || true
+  fi
+  if [ "$PARSED_OK" = "1" ]; then
+    KG_SA=$PARSED_SA
+    KG_NSA=$PARSED_NSA
+    KG_LTE=$PARSED_LTE
+    KG_NAME=$PARSED_NAME
+    KG_SOURCE=live
+    write_band_cache
+    log "known-good source=live name=${KG_NAME:-?}"
+    return 0
+  fi
+  if [ -n "$PARSED_NAME" ]; then
+    KG_NAME=$PARSED_NAME
+  fi
+  if read_band_cache; then
+    KG_SOURCE=cache
+    log "known-good source=cache name=${KG_NAME:-?}"
+    return 0
+  fi
+  model=${MUDIMODEM_MODEL:-}
+  if [ -z "$model" ] && [ -n "${MUDIMODEM_ATI_FILE:-}" ] && [ -f "$MUDIMODEM_ATI_FILE" ]; then
+    model=$(cat "$MUDIMODEM_ATI_FILE" 2>/dev/null || true)
+  fi
+  if [ -z "$model" ] && [ -n "$KG_NAME" ]; then
+    model=$KG_NAME
+  fi
+  if [ -z "$model" ]; then
+    model=$(detect_model_ati || true)
+  fi
+  region=$(region_of "$model")
+  if [ -n "$region" ]; then
+    apply_published "$region"
+    # ATI text is a multi-line blob; only keep a name that is safe to log and cache.
+    if ! printf '%s' "$KG_NAME" | grep -q '^[A-Za-z0-9._+-][A-Za-z0-9._+-]*$'; then
+      KG_NAME="RG650V-$region"
+    fi
+    KG_SOURCE=model
+    log "fallback: published RG650V-$region bands (live module info and cache unavailable)"
+    return 0
+  fi
+  apply_published NA
+  KG_SOURCE=last-resort
+  log "WARNING: region unknown (name=${KG_NAME:-none}); last-resort fallback is the RG650V-NA band list — may drop EU bands n1/n3/n20/n28"
+  return 0
 }
 
 restore_from_pending() {
@@ -130,22 +544,43 @@ case "${1:-}" in
     ;;
   panic)
     SUB="${2:-1}"
-    log "PANIC restore -> known-good SA (sub_id $SUB)"
-    set_band "nr5g_band" "$KG_SA" "$SUB"
+    resolve_known_good
+    log "PANIC restore source=$KG_SOURCE name=${KG_NAME:-?} (sub_id $SUB)"
+    bands_ok=1
+    restore_one "nr5g_band"     "$KG_SA"  "$SUB" || bands_ok=0
+    restore_one "nsa_nr5g_band" "$KG_NSA" "$SUB" || bands_ok=0
+    restore_one "lte_band"      "$KG_LTE" "$SUB" || bands_ok=0
     # Clear cell locks and reset the prefs a lock can leave behind, so panic
     # returns the modem to a fully open, auto-selecting state.
-    at 'AT+QNWLOCK="common/4g",0' "$SUB"
-    at 'AT+QNWLOCK="common/5g",0' "$SUB"
-    at 'AT+QNWLOCK="save_ctrl",0,0' "$SUB"
-    at 'AT+QNWPREFCFG="mode_pref",AUTO' "$SUB"
+    locks_ok=1
+    at_must_ok 'AT+QNWLOCK="common/4g",0' "$SUB" || locks_ok=0
+    at_must_ok 'AT+QNWLOCK="common/5g",0' "$SUB" || locks_ok=0
+    at_must_ok 'AT+QNWLOCK="save_ctrl",0,0' "$SUB" || locks_ok=0
+    at_must_ok 'AT+QNWPREFCFG="mode_pref",AUTO' "$SUB" || locks_ok=0
     # A 4G lock forces nr5g_disable_mode=1; clear it (Finding M1) so panic
     # actually returns to a fully open, NR5G-capable state rather than 4G-only.
-    at 'AT+QNWPREFCFG="nr5g_disable_mode",0' "$SUB"
-    rm -f "$PENDING"
-    log "panic complete"
+    at_must_ok 'AT+QNWPREFCFG="nr5g_disable_mode",0' "$SUB" || locks_ok=0
+    # Bands verified → the saved experiment must not be written back over them.
+    # A failed band restore leaves pending in place so boot-check can still
+    # put the previous config back.
+    if [ "$bands_ok" = "1" ]; then
+      rm -f "$PENDING"
+    fi
+    if [ "$bands_ok" = "1" ] && [ "$locks_ok" = "1" ]; then
+      log "panic complete"
+      exit 0
+    fi
+    log "panic FAILED"
+    echo "panic FAILED; see $LOG" >&2
+    exit 1
+    ;;
+  bands)
+    resolve_known_good
+    printf 'SA=%s\nNSA=%s\nLTE=%s\nSOURCE=%s\nNAME=%s\n' \
+      "$KG_SA" "$KG_NSA" "$KG_LTE" "$KG_SOURCE" "$KG_NAME"
     ;;
   *)
-    echo "usage: $0 {watch|boot-check|panic [sub_id]}" >&2
+    echo "usage: $0 {watch|boot-check|panic [sub_id]|bands}" >&2
     exit 1
     ;;
 esac
