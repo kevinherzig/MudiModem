@@ -29,11 +29,15 @@ _FLASH = b'\xff\x07' * (W * H)                            # full-screen cyan (RG
 
 MUDI_VERSION = "0.1"
 BL_DIR = "/sys/class/backlight/soc:backlight"            # brightness (20..120) + bl_power (0 on / 1 off)
-# Full band lists backed up from the modem before the n71 lock (verified 2026-07-15) — used to
-# RESTORE when band lock is turned off.
-NR5G_BANDS_ALL = "2:5:7:12:13:14:25:26:29:30:38:41:48:66:70:71:77:78"
-NSA_BANDS_ALL  = "2:5:7:12:14:25:26:30:38:41:48:66:71:77:78"
+# Band lists are NOT hardcoded here. NA and EU modules support different sets
+# (issue #11). mudimodem-revert `bands` resolves them: live cellular.modem info,
+# then the /etc cache, then the published list for the modem model.
 MODE_AT = {"auto": "AUTO", "5g": "NR5G", "lte": "LTE"}   # net_mode value -> AT+QNWPREFCFG mode_pref
+
+
+def _colon_has(colon, band):
+    """True when `band` is its own entry in a colon list. '71' is not in '7:12' or '711'."""
+    return str(band) in [p for p in (colon or "").split(":") if p]
 
 
 # ───────────────────────── Theme ─────────────────────────
@@ -827,7 +831,8 @@ class SettingsPage(ScrollPage):
             StepperRow(a, "Default page", "default_page", ["0", "1", "2", "3"],
                        fmt=lambda v: self.PAGE_NAMES[int(v)], wrap=True),
             ToggleRow(a, "Lock band n71", "band_lock", confirm=True,
-                      msg_on="Lock modem to band n71?", msg_off="Restore all NR bands?"),
+                      msg_on="Lock to n71? Skipped if unsupported.",
+                      msg_off="Restore this module's NR bands?"),
             StepperRow(a, "Network mode", "net_mode", ["auto", "5g", "lte"],
                        fmt=lambda v: {"auto": "Auto", "5g": "5G", "lte": "LTE"}[v],
                        wrap=True, confirm=True),
@@ -935,15 +940,57 @@ class App:
             return int(s or 1)
         except Exception:
             return 1
+    def _band_lists(self):
+        """Module-supported SA/NSA/LTE from `mudimodem-revert bands` (no AT writes)."""
+        script = os.environ.get("MUDIMODEM_REVERT", "/usr/sbin/mudimodem-revert")
+        try:
+            o = subprocess.run([script, "bands"], capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.SubprocessError) as e:
+            print("band resolve failed:", e)
+            return None
+        if o.returncode != 0:
+            print("band resolve failed:", (o.stderr or o.stdout or "")[:200])
+            return None
+        out = {}
+        for line in (o.stdout or "").splitlines():
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+        if not out.get("SA") and not out.get("NSA") and not out.get("LTE"):
+            return None
+        if out.get("SOURCE") == "last-resort":
+            print("band resolve WARNING: region unknown; using the NA list")
+        return out
     def _apply_modem(self, skey, val):
         try:
             slot = self._active_slot()
             if skey == "band_lock":
+                lists = self._band_lists()
+                if not lists:
+                    print("band lock skipped: module band set unknown")
+                    if val == "1":
+                        self.settings.set("band_lock", "0")
+                        self.invalidate()
+                    return
+                sa, nsa = lists.get("SA") or "", lists.get("NSA") or ""
                 if val == "1":
-                    _at('AT+QNWPREFCFG="nr5g_band",71', slot); _at('AT+QNWPREFCFG="nsa_nr5g_band",71', slot)
+                    # n71 is an NA band (T-Mobile 600 MHz). An EU module does not
+                    # have it; writing it would not lock the radio to a usable band.
+                    if not _colon_has(sa, "71"):
+                        print("band lock refused: n71 is not in the module SA set "
+                              "(source=%s name=%s)" % (lists.get("SOURCE"), lists.get("NAME")))
+                        self.settings.set("band_lock", "0")
+                        self.invalidate()
+                        return
+                    _at('AT+QNWPREFCFG="nr5g_band",71', slot)
+                    if _colon_has(nsa, "71"):
+                        _at('AT+QNWPREFCFG="nsa_nr5g_band",71', slot)
                 else:
-                    _at('AT+QNWPREFCFG="nr5g_band",%s' % NR5G_BANDS_ALL, slot)
-                    _at('AT+QNWPREFCFG="nsa_nr5g_band",%s' % NSA_BANDS_ALL, slot)
+                    if sa:
+                        _at('AT+QNWPREFCFG="nr5g_band",%s' % sa, slot)
+                    if nsa:
+                        _at('AT+QNWPREFCFG="nsa_nr5g_band",%s' % nsa, slot)
             elif skey == "net_mode":
                 _at('AT+QNWPREFCFG="mode_pref",%s' % MODE_AT.get(val, "AUTO"), slot)
         except Exception as e:

@@ -157,9 +157,10 @@ automatically.` ⇒ **writes NV immediately; there is no commit step and no stag
 
 ### ⚠️ `restore_band` — DO NOT RUN 🟢(exists) ❓(semantics)
 Takes **no argument** in the test form ⇒ reads as an **action, not a query**. Running it to "look"
-would very likely wipe the deliberate n71 lock. It may be a better panic path than our hardcoded
-list (it is the modem's own notion of default) — **verify somewhere other than Kevin's only
-cellular link.**
+would very likely wipe the deliberate n71 lock. It may be a better panic path than the
+published NA/EU fallback lists (it is the modem's own notion of default) — **verify
+somewhere other than Kevin's only cellular link.** Panic itself no longer hardcodes the
+NA SA list; see CLAUDE.md §5.
 
 ### Band values are **numbers**, colon-separated 📘🟢
 ```
