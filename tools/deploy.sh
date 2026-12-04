@@ -15,6 +15,13 @@ echo "target OK: $MODEL"
 
 ./tools/build.sh
 
+# Previous on-device code, before the cats below overwrite it. A keep-settings
+# FOTA does not preserve the root home directory; snapshots live under
+# /etc/mudimodem/rollback. Failure must not abort the deploy.
+echo "snapshotting on-device files into /etc/mudimodem/rollback"
+ssh -o BatchMode=yes "root@$HOST" 'sh -s snapshot' < src/sbin/mudimodem-rollback \
+  || echo "  snapshot failed; continuing" >&2
+
 ssh -o BatchMode=yes "root@$HOST" 'cat > /www/views/gl-sdk4-ui-mudimodem.common.js.gz' \
   < build/gl-sdk4-ui-mudimodem.common.js.gz
 ssh -o BatchMode=yes "root@$HOST" 'cat > /usr/share/oui/menu.d/mudimodem.json' \
@@ -77,12 +84,22 @@ ssh -o BatchMode=yes "root@$HOST" 'cat > /etc/nginx/gl-conf.d/mudimodem.conf' \
   < src/nginx/mudimodem.conf
 echo "FOTA persist tree + keep.d + nginx alias deployed"
 
+# Python dep guard + rollback tool, before the service restarts. The guard
+# must be this copy or start_service cannot call check-runtime. The opkg
+# `install` step stays in install.sh's LCD block (numpy is not for a
+# panel-less deploy).
+ssh -o BatchMode=yes "root@$HOST" 'cat > /usr/sbin/mudimodem-lcddeps && chmod 0755 /usr/sbin/mudimodem-lcddeps' \
+  < src/sbin/mudimodem-lcddeps
+ssh -o BatchMode=yes "root@$HOST" 'cat > /usr/sbin/mudimodem-rollback && chmod 0755 /usr/sbin/mudimodem-rollback' \
+  < src/sbin/mudimodem-rollback
+echo "python dep guard + rollback tool deployed"
+
 if [ -f src/sbin/mudimodem-speedtestd ]; then
   ssh -o BatchMode=yes "root@$HOST" 'cat > /usr/sbin/mudimodem-speedtestd && chmod 0755 /usr/sbin/mudimodem-speedtestd' \
     < src/sbin/mudimodem-speedtestd
   ssh -o BatchMode=yes "root@$HOST" 'cat > /etc/init.d/mudimodem-speedtestd && chmod 0755 /etc/init.d/mudimodem-speedtestd' \
     < src/etc/init.d/mudimodem-speedtestd
-  ssh -o BatchMode=yes "root@$HOST" '/etc/init.d/mudimodem-speedtestd enable; /etc/init.d/mudimodem-speedtestd restart' 2>/dev/null || true
+  ssh -o BatchMode=yes "root@$HOST" '/etc/init.d/mudimodem-speedtestd enable; MUDIMODEM_NO_HEAL=1 /etc/init.d/mudimodem-speedtestd restart' 2>/dev/null || true
   echo "speedtest scheduler deployed + service (re)started (off by default)"
 fi
 
@@ -139,7 +156,7 @@ if [ -f src/sbin/mudimodem-collectd ]; then
   ssh -o BatchMode=yes "root@$HOST" 'cat > /etc/init.d/mudimodem-collectd && chmod 0755 /etc/init.d/mudimodem-collectd' \
     < src/etc/init.d/mudimodem-collectd
   # enable (start on boot) + (re)start now so a new binary takes effect.
-  ssh -o BatchMode=yes "root@$HOST" '/etc/init.d/mudimodem-collectd enable; /etc/init.d/mudimodem-collectd restart' 2>/dev/null || true
+  ssh -o BatchMode=yes "root@$HOST" '/etc/init.d/mudimodem-collectd enable; MUDIMODEM_NO_HEAL=1 /etc/init.d/mudimodem-collectd restart' 2>/dev/null || true
   echo "collector deployed + service (re)started"
 fi
 
@@ -204,6 +221,8 @@ ssh -o BatchMode=yes "root@$HOST" 'f=/etc/sysupgrade.conf; touch "$f"; for p in 
   /usr/sbin/mudimodem-revert \
   /usr/sbin/mudimodem-selfupdate \
   /usr/sbin/mudimodem-lcddeps \
+  /usr/sbin/mudimodem-rollback \
+  /etc/mudimodem/rollback \
   /usr/sbin/mudimodem-collectd \
   /etc/init.d/mudimodem-collectd \
   /usr/bin/mudi.py \

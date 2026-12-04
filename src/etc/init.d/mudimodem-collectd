@@ -1,13 +1,34 @@
 #!/bin/sh /etc/rc.common
 # procd service for the MudiModem background history collector (spec §6).
-# Polls ubus (not AT) and appends samples to /tmp/mudimodem. Respawned on crash.
+# Polls ubus (not AT) and appends samples to /tmp/mudimodem.
+#
+# Python is an opkg package. abfota -k restores this init and not the
+# interpreter, so the first boot after a keep-settings FOTA execs
+# /usr/bin/python3, gets exit 127, and procd's default respawn (5 tries / 5 s)
+# gives up before mudimodem-lcddeps heal has reinstalled it (seen 4.10.2 ->
+# 4.10.4 on 1.8.3). Defer instead of opening an instance — the same pattern as
+# /etc/init.d/mudi. An infinite respawn would log a traceback every few seconds
+# until the feed is up; heal starts us once check-runtime's sentinel is real.
+#
+# MUDIMODEM_NO_HEAL=1 (install.sh / deploy.sh) still defers, but does not
+# background a heal. An install-time restart must not run opkg beside
+# `lcddeps install`.
 
 START=95
 STOP=10
 USE_PROCD=1
 PROG=/usr/sbin/mudimodem-collectd
+DEPS=/usr/sbin/mudimodem-lcddeps
 
 start_service() {
+	if [ -x "$DEPS" ] && ! "$DEPS" check-runtime >/dev/null 2>&1; then
+		logger -t mudimodem-collectd "python runtime missing - deferring start to mudimodem-lcddeps heal"
+		if [ -z "${MUDIMODEM_NO_HEAL:-}" ]; then
+			"$DEPS" heal >/dev/null 2>&1 &
+		fi
+		return 0
+	fi
+
 	procd_open_instance
 	procd_set_param command /usr/bin/python3 "$PROG"
 	procd_set_param respawn

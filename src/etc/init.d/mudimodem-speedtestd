@@ -1,13 +1,29 @@
 #!/bin/sh /etc/rc.common
 # procd service for the optional MudiModem speed-test scheduler. Off by
-# default (see /etc/mudimodem/speedtest-schedule.json). Respawned on crash.
+# default (see /etc/mudimodem/speedtest-schedule.json).
+#
+# Same post-FOTA deferral as mudimodem-collectd: the scheduler is Python, the
+# interpreter is an opkg package abfota does not keep, and procd's default
+# respawn gives up (exit 127) before mudimodem-lcddeps heal reinstalls it.
+# check-runtime is the interpreter sentinel, not the LCD module check — this
+# daemon does not import numpy. MUDIMODEM_NO_HEAL=1 skips the background heal
+# during install.sh / deploy.sh restarts.
 
 START=96
 STOP=10
 USE_PROCD=1
 PROG=/usr/sbin/mudimodem-speedtestd
+DEPS=/usr/sbin/mudimodem-lcddeps
 
 start_service() {
+	if [ -x "$DEPS" ] && ! "$DEPS" check-runtime >/dev/null 2>&1; then
+		logger -t mudimodem-speedtestd "python runtime missing - deferring start to mudimodem-lcddeps heal"
+		if [ -z "${MUDIMODEM_NO_HEAL:-}" ]; then
+			"$DEPS" heal >/dev/null 2>&1 &
+		fi
+		return 0
+	fi
+
 	procd_open_instance
 	procd_set_param command /usr/bin/python3 "$PROG"
 	procd_set_param respawn

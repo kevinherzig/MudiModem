@@ -107,9 +107,10 @@ cat > "$BIN/logger" <<'EOF'
 echo "$*" >> "$WORK/logger.log"
 EOF
 
-# init scripts: record that they were asked to start, never actually start
+# init scripts: record that they were asked to start, never actually start.
+# `enabled` exits 0 — heal only starts services the box has enabled.
 mkdir -p "$WORK/etc/init.d"
-for s in mudi mudi-watch; do
+for s in mudi mudi-watch mudimodem-collectd mudimodem-speedtestd; do
   cat > "$WORK/etc/init.d/$s" <<EOF
 #!/bin/sh
 echo "$s \$1" >> "\$WORK/started.log"
@@ -173,6 +174,18 @@ echo "$out" | grep -q evdev && fail "check must NOT name evdev (it imports fine)
 echo "$out" | grep -q "$SENTINEL" && fail "a partial import must not print the sentinel"
 pass "check exits 1 and reports exactly the missing modules"
 
+# --- 2b. check-runtime: interpreter only, LCD modules are irrelevant ---
+reset
+echo noop > "$WORK/python_mode"
+out=$("$S" check-runtime) && fail "check-runtime must fail when python exits 0 with no stdout"
+[ "$out" = "python-runtime" ] || fail "a silent python must be python-runtime (got: $out)"
+rm -f "$WORK/python_mode"
+printf 'evdev\n' > "$WORK/have"
+out=$("$S" check) && fail "full check must still fail when numpy and PIL are missing"
+out=$("$S" check-runtime) || fail "check-runtime must pass when the interpreter works and only LCD modules are missing (got: $out)"
+[ -z "$out" ] || fail "check-runtime must be silent on success (got: $out)"
+pass "check-runtime ignores numpy/evdev/PIL and still rejects a dead interpreter"
+
 # --- 3. install: runtime packages, only what is missing, pillow --nodeps, order ---
 reset
 echo "python3-numpy - 1.24.3" > "$WORK/installed"   # numpy already there
@@ -217,10 +230,17 @@ chmod +x "$BIN/opkg"
 "$S" install >/dev/null 2>&1 && fail "install must fail when modules still do not import after a 'successful' opkg run"
 pass "install verifies the sentinel, not opkg exit status"
 
-# --- 5. heal: does not start services when the install failed ---
+# --- 5. heal: does not start the panel when the install failed ---
+# The runtime probe can still pass (this stub's python runs). The collector
+# may start; the panel must not.
 reset
-"$S" heal >/dev/null 2>&1 && fail "heal must fail when deps cannot be installed"
-[ -f "$WORK/started.log" ] && fail "heal must NOT start services after a failed install (would re-enter the crash loop)"
+"$S" heal >/dev/null 2>&1 && fail "heal must fail when LCD deps cannot be installed"
+if [ -f "$WORK/started.log" ]; then
+    grep -q 'mudi start' "$WORK/started.log" \
+        && fail "heal must NOT start mudi after a failed LCD install"
+    grep -q 'mudi-watch start' "$WORK/started.log" \
+        && fail "heal must NOT start mudi-watch after a failed LCD install"
+fi
 pass "heal refuses to start the panel after a failed install"
 
 # --- 6. heal: one failure per boot, no infinite retry ---
@@ -234,9 +254,11 @@ pass "heal gives up for the boot rather than looping"
 reset
 write_opkg_ok
 "$S" heal >/dev/null 2>&1 || fail "heal must succeed when the feed works"
-grep -q 'mudi start'       "$WORK/started.log" || fail "heal must start mudi"
-grep -q 'mudi-watch start' "$WORK/started.log" || fail "heal must start mudi-watch"
-pass "heal installs then starts both LCD services"
+grep -q 'mudi start'              "$WORK/started.log" || fail "heal must start mudi"
+grep -q 'mudi-watch start'        "$WORK/started.log" || fail "heal must start mudi-watch"
+grep -q 'mudimodem-collectd start'    "$WORK/started.log" || fail "heal must start mudimodem-collectd"
+grep -q 'mudimodem-speedtestd start'  "$WORK/started.log" || fail "heal must start mudimodem-speedtestd"
+pass "heal installs then starts the panel and the python services"
 
 # --- 7b. install: forces a reinstall when opkg's DB disagrees with imports ---
 # Every package marked installed, yet nothing imports. Trusting opkg here would
@@ -282,6 +304,54 @@ reset; printf 'numpy\nevdev\nPIL\n' > "$WORK/have"
 [ -f "$WORK/started.log" ] && fail "heal must not restart services when nothing was wrong"
 pass "heal is a no-op on a healthy box"
 
+# --- 8b. panel-less box: reinstall the interpreter only, then the daemons ---
+# numpy is ~26 MB and must not land on a router that never had the LCD.
+# Packages are marked installed and the interpreter is a no-op: the FOTA
+# shape where opkg's DB survived a dead /usr/bin/python3.
+reset
+echo noop > "$WORK/python_mode"
+seed_all_installed
+mv "$WORK/etc/init.d/mudi" "$WORK/mudi.init.bak"
+mv "$WORK/etc/init.d/mudi-watch" "$WORK/mudi-watch.init.bak"
+"$S" heal >/dev/null 2>&1 || fail "heal must repair a panel-less box whose interpreter is a no-op"
+grep -q 'python3-numpy' "$WORK/opkg.log" \
+    && fail "a panel-less heal must not install python3-numpy"
+grep -q 'python3-pillow' "$WORK/opkg.log" \
+    && fail "a panel-less heal must not install pillow"
+grep -q 'opkg install --force-reinstall python3-base' "$WORK/opkg.log" \
+    || fail "a panel-less heal must force-reinstall python3-base"
+grep -q 'mudimodem-collectd start' "$WORK/started.log" \
+    || fail "a panel-less heal must start the collector once the runtime confirms"
+grep -q 'mudimodem-speedtestd start' "$WORK/started.log" \
+    || fail "a panel-less heal must start the scheduler once the runtime confirms"
+if [ -f "$WORK/started.log" ]; then
+    grep -q 'mudi start' "$WORK/started.log" && fail "a panel-less heal must not start mudi"
+fi
+mv "$WORK/mudi.init.bak" "$WORK/etc/init.d/mudi"
+mv "$WORK/mudi-watch.init.bak" "$WORK/etc/init.d/mudi-watch"
+pass "panel-less heal reinstalls the runtime only and starts the daemons"
+
+# --- 8c. a disabled panel is not started just because the collector healed ---
+reset
+cat > "$WORK/etc/init.d/mudi" <<EOF
+#!/bin/sh
+echo "mudi \$1" >> "$WORK/started.log"
+[ "\$1" = enabled ] && exit 1
+exit 0
+EOF
+chmod +x "$WORK/etc/init.d/mudi"
+"$S" heal >/dev/null 2>&1 || fail "heal must succeed when only the panel is disabled"
+grep -q 'mudi start' "$WORK/started.log" \
+    && fail "heal must not start a disabled mudi service"
+grep -q 'mudi-watch start' "$WORK/started.log" || fail "an enabled watcher must still start"
+cat > "$WORK/etc/init.d/mudi" <<EOF
+#!/bin/sh
+echo "mudi \$1" >> "$WORK/started.log"
+exit 0
+EOF
+chmod +x "$WORK/etc/init.d/mudi"
+pass "heal does not start a disabled LCD service"
+
 # --- 9 & 10. static repo assertions -------------------------------------------
 # Only meaningful when run from a checkout. On the device (verify.sh passes
 # /usr/sbin/mudimodem-lcddeps) there is no src/ tree, so skip rather than fail —
@@ -295,7 +365,8 @@ fi
 cd "$REPO"
 
 # --- 9. static: the init scripts actually call the guard ---
-for f in src/lcd/mudi.init src/lcd/mudi-watch.init; do
+for f in src/lcd/mudi.init src/lcd/mudi-watch.init \
+         src/etc/init.d/mudimodem-collectd src/etc/init.d/mudimodem-speedtestd; do
   grep -q 'mudimodem-lcddeps' "$f" || fail "$f must consult mudimodem-lcddeps before opening a procd instance"
   grep -q 'heal' "$f"              || fail "$f must spawn a heal when the check fails"
   # the guard must come BEFORE procd_open_instance, or procd still crash-loops
@@ -303,7 +374,21 @@ for f in src/lcd/mudi.init src/lcd/mudi-watch.init; do
   o=$(grep -n 'procd_open_instance' "$f" | head -1 | cut -d: -f1)
   [ -n "$g" ] && [ "$g" -lt "$o" ] || fail "$f: dep check must precede procd_open_instance"
 done
-pass "both init scripts gate procd on the dep check"
+grep -q 'check-runtime' src/etc/init.d/mudimodem-collectd \
+    || fail "collectd must gate on check-runtime, not the LCD module check"
+grep -q 'check-runtime' src/etc/init.d/mudimodem-speedtestd \
+    || fail "speedtestd must gate on check-runtime, not the LCD module check"
+grep -q 'check-runtime' src/lcd/mudi.init \
+    && fail "the LCD init must keep the full module check"
+grep -q 'MUDIMODEM_NO_HEAL' src/etc/init.d/mudimodem-collectd \
+    || fail "collectd restart from install.sh must be able to skip the background heal"
+grep -q 'mudimodem-collectd:95' src/sbin/mudimodem-lcddeps \
+    || fail "heal's start list must name collectd at START 95"
+grep -q '^START=95' src/etc/init.d/mudimodem-collectd \
+    || fail "collectd START= must stay 95 (the heal symlink fallback uses it)"
+grep -q '^START=96' src/etc/init.d/mudimodem-speedtestd \
+    || fail "speedtestd START= must stay 96"
+pass "python inits gate procd on the dep check"
 
 # --- 10. static: the dep list lives in ONE place ---
 grep -q 'LCD_DEPS=' install.sh && fail "install.sh must not carry its own LCD_DEPS list (drift is what broke the panel)"
