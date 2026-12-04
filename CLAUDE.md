@@ -163,7 +163,8 @@ return { get_config = function(args) ... end, set_config = function(args) ... en
 | `/etc/nginx/gl-conf.d/mudimodem.conf` | aliases SPA `/views/gl-sdk4-ui-mudimodem*` + `/mudimodem/` onto the persist tree |
 | `/usr/share/oui/menu.d/mudimodem.json` | menu registration **+ `global_sockets`** (§2) — the read path |
 | `/usr/sbin/mudimodem-revert` | detached auto-revert watchdog + ssh panic-restore |
-| `/usr/sbin/mudimodem-lcddeps` | LCD python dep guard + post-FOTA self-heal (§9); **single source of truth for the dep list** — `install.sh` and both LCD init scripts call it |
+| `/usr/sbin/mudimodem-lcddeps` | Python dep guard + post-FOTA self-heal (§9). **Single source of truth for the package list.** `check` is the LCD imports; `check-runtime` is the interpreter only. install.sh, the LCD inits, collectd, and speedtestd all call it |
+| `/usr/sbin/mudimodem-rollback` | Deploy/install snapshot of the previous code under `/etc/mudimodem/rollback` (FOTA-kept, pruned to 2). Not `/root` |
 | `/www/mudimodem/at-library.json.gz` | community AT command library (§7a); static, axios-fetched |
 | `/usr/lib/mudimodem/mudimodem-at.py` | our own AT channel on `/dev/at_mdm0` (§7a); backend spawns it |
 | `/www/views/gl-sdk4-ui-mudimodem-console.common.js.gz` | the AT-console tab chunk (lazy-loaded) |
@@ -591,14 +592,36 @@ router and searchable. It's a differentiator no router UI has.
   code. A zero-byte `/usr/bin/python3.11` is ENOEXEC; BusyBox ash re-executes it as an empty shell
   script, so `python3 -c ...` exits 0 and prints nothing (GL-E5800 4.10.2, issue #6).
   Fix: **`/usr/sbin/mudimodem-lcddeps`** (§5) — `check` requires the sentinel `LCDDEPS_OK` on stdout
-  after numpy, evdev and PIL import. The init scripts run `check` before opening a procd instance
-  and spawn `heal` if it fails, so a dep-less **or interpreter-dead** box **defers** instead of
+  after numpy, evdev and PIL import. The LCD init scripts run `check` before opening a procd
+  instance and spawn `heal` if it fails, so a dep-less **or interpreter-dead** box **defers** instead of
   crash-looping. A failed probe `--force-reinstall`s `python3-base`, `libpython3-3.11` and
   `python3-light` with the LCD module packages, then re-verifies.
+  **`check-runtime`** is the same sentinel with no LCD modules. `mudimodem-collectd` and
+  `mudimodem-speedtestd` gate on it. They are Python too, and a keep-settings FOTA (4.10.2 →
+  4.10.4, MudiModem 1.8.3) left both dead: `/usr/bin/python3` was absent, each exec exited 127,
+  and procd's default respawn (5 tries) gave up before `heal` reinstalled the interpreter. The
+  LCD services had already deferred, which is why only they came back. `heal` now starts every
+  *enabled* service whose probe passes — collector and scheduler once the runtime sentinel
+  prints, the panel only once the LCD imports do, and only when those inits exist. A panel-less
+  box gets the interpreter packages and not numpy. install.sh and deploy.sh set
+  `MUDIMODEM_NO_HEAL=1` on their service restarts so that restart does not background a second
+  opkg next to `lcddeps install`. There is no cron, and the glbattlimit init/hotplug are shell.
+  The AT tool, library tool, and one-shot speedtest runner are spawned by RPC, not at boot.
   ⇒ **Any new add-on dependency that is an opkg package needs the same treatment; listing it in
   `keep.d` is the wrong instinct** — 30 MB of numpy would land on `/dev/mmcblk0p66`, the partition
   that filled to 100% (a runaway `ipacm_log.txt`) and silently killed a firmware upgrade on
   2026-08-18, and it breaks anyway the moment a firmware ships a different Python minor.
+- **Rollback copies do not belong in the root home directory.** abfota copies only keep.d paths
+  under `/etc /usr /lib /bin /sbin /data /var`. A tree under `/root` (the root user's home) is
+  dropped. `install.sh` and `tools/deploy.sh` snapshot the previous *code* — sbin, inits, the rpc
+  plugin, the small helpers — into `/etc/mudimodem/rollback/<timestamp>/` before overwriting it,
+  prune to the two newest, and skip a file over 256 KB. History, speedtest results, and user json
+  stay where they already live (`/etc/mudimodem/`, already in keep.d) and are not copied again.
+  The UI chunks already have a FOTA copy under `/usr/share/mudimodem/`. If a leftover
+  `/root/mudimodem-rollback`, `mudimodem-backup`, or `mudimodem-prev` directory (or a timestamped
+  sibling) is still on disk and under 1.5 MB, `snapshot` moves it into the keep path. The repo
+  itself never wrote those `/root` paths; they are the on-device trees a FOTA deletes.
+  `keep.d` lists `/usr/sbin/mudimodem-rollback` and `/etc/mudimodem/rollback/`.
 - Band/cell lock persists in **modem NV** — it survives reflash *and* factory reset. The panic
   restore is the only way back.
 - The Mudi is a travel router on cellular — reachability is intermittent by design.
@@ -626,7 +649,8 @@ MudiModem/
 │   ├── at-library.snapshot.json ← baked fallback; sources in kevinherzig/mudi7-at-library (§7a)
 │   ├── rpc/mudimodem            ← backend, incl. get_lcd/set_lcd (§12, 2026-07-24 merge)
 │   ├── sbin/mudimodem-collectd  ← single modem-read daemon; broadcasts over Unix socket + latest.json
-│   ├── sbin/mudimodem-lcddeps   ← LCD python dep guard + post-FOTA self-heal (§9)
+│   ├── sbin/mudimodem-lcddeps   ← Python dep guard + post-FOTA self-heal (§9)
+│   ├── sbin/mudimodem-rollback  ← pre-deploy code snapshot under /etc/mudimodem/rollback
 │   ├── upgrade/keep.d/mudimodem ← A/B FOTA keep list (e5800; see §9)
 │   ├── nginx/mudimodem.conf     ← gl-conf.d alias: SPA URLs → /usr/share/mudimodem/www
 │   └── lcd/                     ← vendored MudiUI front-LCD renderer (mudi.py, mudi-watch.py,
@@ -638,6 +662,8 @@ MudiModem/
 │   └── mudimodem-at.py          ← our own AT channel on /dev/at_mdm0 (Python stdlib; Phase 3 console)
 ├── test/chunk.test.js           ← local Node test: evals the chunk exactly as the SPA does
 ├── test/lcddeps.test.sh         ← stubbed opkg/python3: sentinel, no-op interpreter, ordering, force-reinstall, deferral
+├── test/pydeps-boot.test.sh     ← collectd/speedtestd defer when check-runtime fails; no procd instance
+├── test/rollback.test.sh        ← snapshots under /etc/mudimodem/rollback, prune, legacy /root move
 ├── test/battery-chunk.test.js       ← evals the battery chunk; lane domains, reduce, gaps
 ├── test/backend-battery-history.test.lua
 ├── test/test_collectd.py        ← collectd broadcast socket + latest.json test
@@ -906,3 +932,11 @@ MudiModem/
   toggle uses `mudimodem-revert bands` and will not lock n71, or restore the NA lists,
   on a module that does not support them. Not run on hardware: no device here, and a
   live panic must not be fired from the tests.
+- ✅ **Python services survive a keep-settings FOTA (1.8.4).** `mudimodem-collectd` and
+  `mudimodem-speedtestd` defer on `check-runtime` instead of letting procd burn five exit-127
+  respawns before `mudimodem-lcddeps heal` has reinstalled the interpreter. `heal` then starts
+  the enabled daemons; the panel still waits for the full LCD check. Stubbed in
+  `test/lcddeps.test.sh` and `test/pydeps-boot.test.sh`. Not confirmed on hardware.
+- ✅ **Deploy snapshots live under `/etc/mudimodem/rollback` (1.8.4).** Two newest code copies,
+  large files skipped, `/root` is not a destination. `test/rollback.test.sh`. Not confirmed
+  on hardware.

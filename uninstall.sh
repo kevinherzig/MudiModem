@@ -37,6 +37,8 @@ FILES="
 /usr/sbin/mudimodem-revert
 /usr/sbin/mudimodem-selfupdate
 /usr/sbin/mudimodem-lcddeps
+/usr/sbin/mudimodem-rollback
+/etc/mudimodem/rollback
 /usr/share/gl-validator.d/mudimodem.lua
 /usr/lib/oui-httpd/rpc/mudimodem
 /usr/sbin/mudimodem-collectd
