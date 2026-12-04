@@ -11,13 +11,25 @@ CPython stdlib only. curl handles TLS (proven on the box; system CA bundle).
 Env overrides (tests/forks):
   MUDIMODEM_LIB_URL          base raw dir URL (default = pinned official repo)
   MUDIMODEM_CACHE            cache .gz path (default /www/mudimodem/at-library.json.gz)
+  MUDIMODEM_CACHE_FALLBACK   second cache. Unset + default primary → the FOTA
+                             persist copy. Unset + a custom MUDIMODEM_CACHE →
+                             no fallback (hermetic tests). Empty string disables it.
   MUDIMODEM_CURL             curl binary (default 'curl')
   MUDIMODEM_SKIP_MODEL_GUARD '1' to bypass the E5800 write guard (tests only)
+
+/www is not kept across a GL A/B FOTA (issue #10). nginx serves the library
+from the persist tree (gl-conf.d alias → /usr/share/mudimodem/www/...), so a
+missing /www copy must not read as revision "unknown" (that paints "Update
+available" after every upgrade), and a refresh must update the persist copy
+too or the console keeps serving the pre-upgrade snapshot.
 """
 import gzip, json, os, subprocess, sys, tempfile
 
 DEFAULT_URL = "https://raw.githubusercontent.com/kevinherzig/mudi7-at-library/main/dist"
 DEFAULT_CACHE = "/www/mudimodem/at-library.json.gz"
+# install.sh persist_www of the /www cache. Survives abfota -k; nginx's
+# /mudimodem/ alias reads this tree, not /www.
+PERSIST_CACHE = "/usr/share/mudimodem/www/mudimodem/at-library.json.gz"
 MAX_BYTES = 1 << 20   # 1 MiB sanity cap
 
 
@@ -39,6 +51,59 @@ def cache_path():
     return os.getenv("MUDIMODEM_CACHE", DEFAULT_CACHE)
 
 
+def cache_targets():
+    """Paths to read (first hit wins) and to write on refresh, primary first.
+
+    A custom MUDIMODEM_CACHE with no fallback env does not consult the device
+    persist path, so unit tests stay hermetic. On the router (neither env set)
+    the persist copy is the fallback.
+    """
+    primary = cache_path()
+    if "MUDIMODEM_CACHE_FALLBACK" in os.environ:
+        fb = os.environ["MUDIMODEM_CACHE_FALLBACK"].strip()
+        extra = [fb] if fb else []
+    elif os.getenv("MUDIMODEM_CACHE") is None:
+        extra = [PERSIST_CACHE]
+    else:
+        extra = []
+    out = []
+    for path in [primary] + extra:
+        if path and path not in out:
+            out.append(path)
+    return out
+
+
+def read_revision(path):
+    """Revision string from one gzipped library, or None if it isn't usable."""
+    try:
+        with gzip.open(path, "rb") as f:
+            data = json.loads(f.read().decode())
+        if isinstance(data, dict):
+            rev = data.get("revision")
+            if rev:
+                return rev
+    except Exception:
+        return None
+    return None
+
+
+def write_gz(path, payload):
+    d = os.path.dirname(path) or "."
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, suffix=".gz.tmp")
+    try:
+        with os.fdopen(fd, "wb") as f, gzip.GzipFile(fileobj=f, mode="wb", mtime=0) as gz:
+            gz.write(json.dumps(payload, separators=(",", ":")).encode())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def fetch(url, max_time):
     p = subprocess.run([os.getenv("MUDIMODEM_CURL", "curl"), "-fsS",
                         "--max-time", str(max_time), url], capture_output=True)
@@ -50,12 +115,13 @@ def fetch(url, max_time):
 
 
 def local_revision():
-    try:
-        with gzip.open(cache_path(), "rb") as f:
-            data = json.loads(f.read().decode())
-        return data.get("revision", "unknown") if isinstance(data, dict) else "unknown"
-    except Exception:
-        return "unknown"   # status display is best-effort — never crash the check
+    # First readable cache wins. A missing or truncated /www file (FOTA wipes
+    # it) falls through to the persist copy instead of reporting "unknown".
+    for path in cache_targets():
+        rev = read_revision(path)
+        if rev:
+            return rev
+    return "unknown"   # status display is best-effort — never crash the check
 
 
 def is_e5800():
@@ -96,23 +162,14 @@ def cmd_refresh():
             and data["entries"] and data.get("revision")
             and data.get("version") is not None):
         return {"ok": False, "error": "fetched library failed sanity check"}
-    path = cache_path()
-    d = os.path.dirname(path) or "."
-    tmp = None
-    try:
-        os.makedirs(d, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=d, suffix=".gz.tmp")
-        with os.fdopen(fd, "wb") as f, gzip.GzipFile(fileobj=f, mode="wb", mtime=0) as gz:
-            gz.write(json.dumps(data, separators=(",", ":")).encode())
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, path)
-    except OSError as e:
-        if tmp:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-        return {"ok": False, "error": "write failed: %s" % e}
+    errors = []
+    for path in cache_targets():
+        try:
+            write_gz(path, data)
+        except OSError as e:
+            errors.append("%s: %s" % (path, e))
+    if errors:
+        return {"ok": False, "error": "write failed: %s" % "; ".join(errors)}
     return {"ok": True, "revision": data["revision"], "count": len(data["entries"])}
 
 

@@ -7,6 +7,8 @@
 //
 // Reads come two ways, both server-trusted:
 //   - live status: this.$store.getters.moduleStatus("cellular.*") over /ws
+//   - 4.10.4 gap:  mudimodem.get_radio, polled only when that store is missing
+//                  cell_info or SIM status (firmware split; issue #10)
 //   - band model:  window.$rpcRequest("call",["sid","mudimodem","get_bands",{}])
 // The "sid" string is a verbatim placeholder GL swaps for the session cookie.
 //
@@ -49,6 +51,14 @@ module.exports = {
       histNowAt: 0,           // browser clock at that same instant (skew correction)
       histFetching: false,    // one strip fetch at a time
       histTimer: null,        // strip poll interval handle
+      // get_radio snapshot. Null until the websocket store is missing the
+      // fields 4.10.4 stopped publishing (cell_info, sims_status). On 4.8 /
+      // 4.10.2 the store is complete and this stays null — the page keeps
+      // reading the websocket and does not poll.
+      radio: null,
+      radioFetching: false,
+      radioTimer: null,
+      RADIO_POLL_MS: 5000,
       styleId: "mudimodem-css",
       bands: null,          // get_bands result, once fetched
       bandsLoading: false,
@@ -171,13 +181,23 @@ module.exports = {
       return (s && s.moduleStatus) ? s.moduleStatus : function () { return {}; };
     },
     modem() {
-      var modems = this.ms("cellular.modems_info").modems || [];
-      return modems.filter(function (m) { return m.type === 0; })[0] || modems[0] || {};
+      var list = this.wsList("cellular.modems_info", "modems");
+      if (!list) {
+        var r = this.radio && this.radio.modem;
+        if (r && (r.bus || r.name || r.type != null || r.band)) list = [r];
+      }
+      list = list || [];
+      return list.filter(function (m) { return m.type === 0; })[0] || list[0] || {};
     },
     modemStatus() {
-      var self = this;
-      var modems = this.ms("cellular.modems_status").modems || [];
-      return modems.filter(function (m) { return m.bus === self.modem.bus; })[0] || modems[0] || {};
+      var list = this.wsList("cellular.modems_status", "modems");
+      if (!list) {
+        var r = this.radio && this.radio.modem;
+        if (r && r.current_sim_slot != null) list = [r];
+      }
+      list = list || [];
+      var bus = this.modem.bus;
+      return list.filter(function (m) { return m.bus === bus; })[0] || list[0] || {};
     },
     // GL declares ONE active SIM: the SELECTED slot (current_sim_slot). The panel
     // anchors on THAT SIM and shows its state honestly — even when it is
@@ -187,23 +207,56 @@ module.exports = {
     servingNet() {
       var self = this;
       var bus = this.modem.bus;
-      var nets = (this.ms("cellular.networks_info").networks || [])
-        .filter(function (n) { return !bus || n.bus == null || n.bus === bus; });
-      return nets.filter(function (n) { return String(n.slot) === String(self.activeSlot); })[0] || {};
+      var slot = this.activeSlot;
+      var match = function (n) {
+        // No selected slot yet → no serving cell. Never borrow "the first
+        // network" (that was the other SIM's cell on a DSDS box).
+        if (!n || slot == null) return false;
+        if (String(n.slot) !== String(slot)) return false;
+        if (bus && n.bus != null && n.bus !== bus) return false;
+        return true;
+      };
+      var ws = (this.ms("cellular.networks_info").networks || []).filter(match)[0];
+      if (ws && this.cellHasMetrics(ws.cell_info)) return ws;
+      var rn = ((this.radio && this.radio.networks) || []).filter(match)[0];
+      if (rn && this.cellHasMetrics(rn.cell_info)) {
+        if (!ws) return rn;
+        var merged = {};
+        for (var k in ws) {
+          if (Object.prototype.hasOwnProperty.call(ws, k)) merged[k] = ws[k];
+        }
+        merged.cell_info = rn.cell_info;
+        return merged;
+      }
+      return ws || rn || {};
     },
     serving() { return this.servingNet.cell_info || {}; },
-    // Is the active SIM actually registered (has a serving cell)?
-    activeRegistered() { return this.serving.rsrp !== undefined && this.serving.rsrp !== null && this.serving.rsrp !== ""; },
-    anyNetwork() { return (this.ms("cellular.networks_info").networks || []).length > 0; },
+    // Registration is GL's SIM status code 6. RSRP is a signal reading, not
+    // proof the SIM is registered: 4.10.4 publishes no cell_info on the
+    // websocket while the SIM is registered, and a searching SIM (status 5)
+    // can still report a stale RSRP. Unknown status stays unregistered.
+    activeRegCode() {
+      var self = this;
+      var sims = this.simRows("status");
+      var s = sims.filter(function (x) { return String(x.slot) === String(self.activeSlot); })[0];
+      if (!s) return undefined;
+      return this.numStatus(s.status);
+    },
+    activeRegistered() { return this.activeRegCode === 6; },
+    regKnown() { return this.activeRegCode !== undefined; },
+    anyNetwork() {
+      if ((this.ms("cellular.networks_info").networks || []).length > 0) return true;
+      return ((this.radio && this.radio.networks) || []).length > 0;
+    },
     activeSim() {
       var self = this;
-      var sims = this.ms("cellular.sims_info").sims || [];
+      var sims = this.simRows("info");
       return sims.filter(function (s) { return String(s.slot) === String(self.activeSlot); })[0] || {};
     },
     // Carrier of the ACTIVE SIM (from sim status), for the strip label.
     servingCarrier() {
       var self = this;
-      var sims = this.ms("cellular.sims_status").sims || [];
+      var sims = this.simRows("status");
       var s = sims.filter(function (x) { return String(x.slot) === String(self.activeSlot); })[0] || {};
       if (s.carrier) return s.carrier;
       return this.activeSim.mcc ? (this.activeSim.mcc + this.activeSim.mnc) : "";
@@ -213,9 +266,9 @@ module.exports = {
     // facts GL never shows together (selected slot vs data-carrying slot).
     slotCards() {
       var self = this;
-      var infos = this.ms("cellular.sims_info").sims || [];
-      var stats = this.ms("cellular.sims_status").sims || [];
-      var nets = this.ms("cellular.networks_status").networks || [];
+      var infos = this.simRows("info");
+      var stats = this.simRows("status");
+      var nets = this.netLinkRows();
       return [1, 2].map(function (slot) {
         var bySlot = function (arr) {
           return arr.filter(function (x) { return String(x.slot) === String(slot); })[0] || {};
@@ -223,6 +276,8 @@ module.exports = {
         var info = bySlot(infos), st = bySlot(stats), net = bySlot(nets);
         var home = self.plmnName(info.mcc, info.mnc);
         var named = !!self.PLMN[String(info.mcc || "") + String(info.mnc || "")];
+        var code = self.numStatus(st.status);
+        var link = self.numStatus(net.status);
         return {
           slot: slot,
           selected: String(self.activeSlot) === String(slot),
@@ -231,18 +286,19 @@ module.exports = {
           // CONNECTION_FAILED:3}. dial_status is NOT this: dial_status===1 is a
           // transient "dialing" retry that a DISCONNECTED slot shows while it
           // keeps trying — using it painted a stalled AT&T slot as the data slot.
-          data: net.status === 0,
-          reg: st.status,
+          data: link === 0,
+          reg: code,
           // A SIM is PRESENT per GL's own status codes (5 searching / 6 registered).
           // status 0 = No SIM: the modem may still report a stale/garbage iccid
           // during a re-scan, so never key identity/form off the iccid string.
-          present: st.status === 5 || st.status === 6,
+          // Codes may arrive as numbers (4.8) or numeric strings (later firmware).
+          present: code === 5 || code === 6,
           carrier: st.carrier || "",
           home: home,
           // Roaming claim only when confident: registered, home PLMN known, and
           // the serving carrier's name doesn't contain the home name (or vice
           // versa — "T-Mobile" vs "T-Mobile US" is home, not roaming).
-          roaming: st.status === 6 && named && !!st.carrier &&
+          roaming: code === 6 && named && !!st.carrier &&
             !self.nameOverlap(home, st.carrier),
           iccid: info.iccid || "", imsi: info.imsi || "",
           phone: info.phone_number || "",
@@ -326,13 +382,14 @@ module.exports = {
   created() { this.injectStyle(); },
   mounted() {
     this.startStripPoll();   // strip history comes from the collector daemon
+    this.startRadioPoll();   // fills cell_info / SIM status when the websocket cannot
     if (this.tab === "tracking") this.loadTracking();
     // Load the band/lock model up front so the banner's mode + tower badges have
     // data whatever tab we land on (the tab watcher only fires on a change).
     if (!this.bands && !this.bandsLoading) this.fetchBands();
   },
   beforeDestroy() {
-    this.clearCountdown(); this.clearSwitchState(); this.stopStripPoll();
+    this.clearCountdown(); this.clearSwitchState(); this.stopStripPoll(); this.stopRadioPoll();
     if (this.resetTimer) clearTimeout(this.resetTimer);
     if (this.updateConfirmTimer) clearTimeout(this.updateConfirmTimer);
     if (this.updatePollTimer) clearTimeout(this.updatePollTimer);
@@ -1658,6 +1715,110 @@ module.exports = {
       if (has(d.policy[group], b)) return "permitted";
       return "blocked";
     },
+    // Numeric status, or undefined. "6" and 6 are the same GL code; a blank
+    // is unknown, not zero.
+    numStatus(v) {
+      if (v === undefined || v === null || v === "") return undefined;
+      var n = Number(v);
+      return isNaN(n) ? undefined : n;
+    },
+    cellHasMetrics(cell) {
+      if (!cell) return false;
+      if (cell.rsrp !== undefined && cell.rsrp !== null && cell.rsrp !== "") return true;
+      if (cell.id !== undefined && cell.id !== null && cell.id !== "") return true;
+      if (cell.band !== undefined && cell.band !== null && cell.band !== "") return true;
+      return false;
+    },
+    // Websocket list, or null when that publication is missing / empty so the
+    // caller can fall back to get_radio. Also accepts the 4.10 flat object
+    // (no .modems / .sims wrapper) and a bare array.
+    wsList(name, key) {
+      var block = this.ms(name) || {};
+      if (Object.prototype.toString.call(block) === "[object Array]") {
+        return block.length ? block : null;
+      }
+      var rows = block[key];
+      if (rows && rows.length) return rows;
+      if (key === "modems" && block.modems == null &&
+          (block.current_sim_slot != null || block.name || block.band || block.type != null)) {
+        return [block];
+      }
+      if ((key === "sims" || key === "networks") && block[key] == null &&
+          (block.slot != null || block.status != null || block.iccid != null || block.carrier != null)) {
+        return [block];
+      }
+      return null;
+    },
+    // SIM identity ("info") or registration ("status"). The websocket wins
+    // when it actually has rows; otherwise the normalized get_radio snapshot,
+    // whose sims[] carry both.
+    simRows(kind) {
+      var name = kind === "info" ? "cellular.sims_info" : "cellular.sims_status";
+      var ws = this.wsList(name, "sims");
+      if (ws) return ws;
+      return (this.radio && this.radio.sims) || [];
+    },
+    netLinkRows() {
+      var ws = this.wsList("cellular.networks_status", "networks");
+      if (ws) return ws;
+      return (this.radio && this.radio.networks) || [];
+    },
+    // True only when the WEBSOCKET (not the radio snapshot) is missing the
+    // slot, the SIM rows, or a serving cell for a SIM we already know is
+    // registered. Keeping the check on the websocket means a filled-in radio
+    // snapshot does not stop the poll — 4.10.4 never grows cell_info back.
+    // A complete 4.8 / 4.10.2 store returns false and get_radio is not called.
+    wsNeedsRadio() {
+      var st = this.ms("cellular.modems_status") || {};
+      var slot = null;
+      var modems = st.modems;
+      if (modems && modems.length && modems[0] && modems[0].current_sim_slot != null) {
+        slot = modems[0].current_sim_slot;
+      } else if (!modems && st.current_sim_slot != null) {
+        slot = st.current_sim_slot;
+      }
+      var sims = (this.ms("cellular.sims_status") || {}).sims || [];
+      var hasSim = false;
+      var code;
+      for (var i = 0; i < sims.length; i++) {
+        if (!sims[i] || sims[i].status === undefined || sims[i].status === null || sims[i].status === "") continue;
+        hasSim = true;
+        if (slot != null && String(sims[i].slot) === String(slot)) code = Number(sims[i].status);
+      }
+      if (slot == null || !hasSim) return true;
+      if (code === 6) {
+        var nets = (this.ms("cellular.networks_info") || {}).networks || [];
+        var cell = {};
+        for (var k = 0; k < nets.length; k++) {
+          if (String(nets[k].slot) === String(slot)) { cell = nets[k].cell_info || {}; break; }
+        }
+        if (!this.cellHasMetrics(cell)) return true;
+      }
+      return false;
+    },
+    fetchRadio() {
+      var self = this;
+      if (this.radioFetching || this.pollStopped) return Promise.resolve(null);
+      if (!this.wsNeedsRadio()) return Promise.resolve(null);
+      if (typeof window === "undefined" || !window.$axios) return Promise.resolve(null);
+      this.radioFetching = true;
+      return this.rpcSilent("get_radio", {}, 8000).then(function (res) {
+        self.radioFetching = false;
+        if (self.pollStopped || !res) return null;
+        self.radio = res;
+        return res;
+      });
+    },
+    startRadioPoll() {
+      var self = this;
+      if (this.radioTimer || typeof window === "undefined") return;
+      this.fetchRadio();
+      this.radioTimer = setInterval(function () { self.fetchRadio(); }, this.RADIO_POLL_MS);
+    },
+    stopRadioPoll() {
+      if (this.radioTimer) { clearInterval(this.radioTimer); this.radioTimer = null; }
+    },
+
     // ---- strip trace, fed by mudimodem-collectd via get_history ----
 
     // Post to /rpc via $axios DIRECTLY, not $rpcRequest. $rpcRequest's axios
@@ -2478,10 +2639,17 @@ module.exports = {
           ))
         ])
       ];
+    } else if (this.activeRegistered && this.activeSlot) {
+      // Registered, but the serving-cell metrics are not in the store yet
+      // (4.10.4 moves cell_info off network info). Do not call that "not
+      // registered" — status 6 already answered the question.
+      stripKids = [h("div", { staticClass: "mm-empty" },
+        "SIM " + this.activeSlot + " is registered, but signal readings are not in yet." +
+          (this.servingCarrier ? " - " + this.servingCarrier : ""))];
     } else {
       var slot = this.activeSlot;
       stripKids = [h("div", { staticClass: "mm-empty" },
-        (slot && this.anyNetwork)
+        (slot && this.regKnown)
           ? "SIM " + slot + " (active) is not registered on a network right now" +
             (this.servingCarrier ? " - " + this.servingCarrier : "") + "."
           : "Waiting for the modem's first status push over the websocket...")];

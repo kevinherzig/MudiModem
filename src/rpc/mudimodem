@@ -2,7 +2,8 @@
 -- functions.  ubus.call() here may use DOTTED object names (server-side, past
 -- the /rpc dot gate), which is the whole reason this backend exists.
 --
--- Reads: get_bands (three-layer model). Writes: set_bands (SA allowlist) +
+-- Reads: get_bands (three-layer model), get_radio (firmware-shaped
+-- cellular.* payloads normalized for the page). Writes: set_bands (SA allowlist) +
 -- confirm, both behind the /usr/sbin/mudimodem-revert confirm-or-revert
 -- watchdog. set_bands refuses to write unless the watchdog has ARMED first.
 --
@@ -145,18 +146,154 @@ local function resolve_sub_id(want_plmn)
   return 1, nil, false                            -- fallback: sub_id 1, flagged
 end
 
+-- A numeric reading, or nil. Rejects cjson null / tables so a missing field
+-- cannot throw, and so status 0 (CONNECTED / No-SIM depending on the object)
+-- stays 0 instead of falling through a Lua `or`.
+local function num(v)
+  local t = type(v)
+  if t ~= "number" and t ~= "string" then return nil end
+  if v == "" then return nil end
+  return tonumber(v)
+end
+
+-- Firmware 4.8 wraps the modem as {modems={...}}. Firmware 4.10+ returns the
+-- modem object itself (issue #5). An explicit modems key always wins, even
+-- when the array is empty — that is "no modem", not a flat object.
+local function first_modem(res)
+  if type(res) ~= "table" then return nil end
+  if res.modems ~= nil then
+    if type(res.modems) == "table" then return res.modems[1] end
+    return nil
+  end
+  if res.current_sim_slot ~= nil or res.band ~= nil or res.name ~= nil
+     or res.bus ~= nil or res.type ~= nil then
+    return res
+  end
+  return nil
+end
+
+-- Turn one ubus list into an array of row tables.
+-- Accepts {<key>={...}}, a bare array, one record, or a slot-keyed dict
+-- ({["1"]={...}}). Unknown shapes become {}.
+local function expand_rows(rows)
+  if type(rows) ~= "table" then return {} end
+  if rows[1] ~= nil then return rows end
+  if next(rows) == nil then return {} end
+  if rows.slot ~= nil or rows.status ~= nil or rows.iccid ~= nil
+     or rows.carrier ~= nil or rows.mcc ~= nil or rows.bus ~= nil then
+    return { rows }
+  end
+  local out = {}
+  for k, v in pairs(rows) do
+    if type(v) == "table" then
+      if v.slot == nil then v.slot = num(k) or k end
+      out[#out + 1] = v
+    end
+  end
+  return out
+end
+
+local function rows_of(res, key)
+  if type(res) ~= "table" then return {} end
+  if res[key] ~= nil then return expand_rows(res[key]) end
+  -- A cell_info payload also carries `slot`; it is not a network list.
+  if res.signal ~= nil or res.cell_id ~= nil then return {} end
+  return expand_rows(res)
+end
+
+local function is_cell_payload(net)
+  return type(net) == "table" and (net.signal ~= nil or net.cell_id ~= nil)
+end
+
+local function cell_has_metrics(cell)
+  if type(cell) ~= "table" then return false end
+  if cell.rsrp ~= nil and cell.rsrp ~= "" then return true end
+  if cell.id ~= nil and cell.id ~= "" then return true end
+  if cell.band ~= nil and cell.band ~= "" then return true end
+  return false
+end
+
+-- 4.10 cellular.network cell_info → the cell_info shape the page already
+-- reads (id / mode / tx_channel). A numeric network_type is stringified and
+-- NOT mapped to "NR5G"/"LTE" — that enum is unverified (issue #5).
+local function cell_from_payload(net)
+  if not is_cell_payload(net) then return nil end
+  local sigs = net.signal
+  local cell = (type(sigs) == "table" and sigs[1]) or {}
+  if type(cell) ~= "table" then cell = {} end
+  local mode = cell.mode or cell.network_type or net.network_type
+  if type(mode) == "number" then mode = tostring(mode) end
+  local id = net.cell_id
+  if id == nil then id = cell.id end
+  local tx = cell.tx_channel
+  if tx == nil then tx = cell.earfcn end
+  if tx == nil then tx = net.earfcn end
+  return {
+    id = id, band = cell.band, mode = mode,
+    rsrp = cell.rsrp, rsrq = cell.rsrq, rssi = cell.rssi, sinr = cell.sinr,
+    rsrp_level = cell.rsrp_level, sinr_level = cell.sinr_level,
+    rsrq_level = cell.rsrq_level, dl_bandwidth = cell.dl_bandwidth,
+    tx_channel = tx,
+  }
+end
+
+local function merge_sims(info_rows, status_rows)
+  local by, order = {}, {}
+  local function touch(slot)
+    local k = tostring(slot)
+    if not by[k] then
+      by[k] = { slot = slot }
+      order[#order + 1] = k
+    end
+    return by[k]
+  end
+  for _, s in ipairs(info_rows) do
+    local row = touch(s.slot)
+    row.iccid = s.iccid
+    row.imsi = s.imsi
+    row.mcc = s.mcc
+    row.mnc = s.mnc
+    row.phone_number = s.phone_number
+    row.apn_list = s.apn_list
+  end
+  for _, s in ipairs(status_rows) do
+    local row = touch(s.slot)
+    local code = num(s.status)
+    if code ~= nil then row.status = code end
+    if s.carrier ~= nil then row.carrier = s.carrier end
+    if s.apn ~= nil then row.apn = s.apn end
+    if row.iccid == nil and s.iccid ~= nil then row.iccid = s.iccid end
+  end
+  local out = {}
+  for _, k in ipairs(order) do out[#out + 1] = by[k] end
+  table.sort(out, function(a, b)
+    local na, nb = tonumber(a.slot) or 0, tonumber(b.slot) or 0
+    if na ~= nb then return na < nb end
+    return tostring(a.slot) < tostring(b.slot)
+  end)
+  return out
+end
+
+local function link_status(link_by, slot, fallback)
+  local lk = link_by[tostring(slot)]
+  if lk ~= nil then
+    local n = num(lk.status)
+    if n ~= nil then return n end
+  end
+  return num(fallback)
+end
+
 -- Resolve the active subscription end-to-end: find the serving slot's PLMN from
 -- ubus, then the sub_id whose QSPN matches it. Returns (sub_id, plmn, matched, slot).
 local function resolve_active()
   local want_plmn
   local st = ucall("cellular.modem", "status", {})
-  local slot = st and st.modems and st.modems[1] and st.modems[1].current_sim_slot
+  local slot = first_modem(st)
+  slot = slot and slot.current_sim_slot
   local sims = ucall("cellular.sim", "info", {})
-  if sims and sims.sims then
-    for _, s in ipairs(sims.sims) do
-      if tostring(s.slot) == tostring(slot) and s.mcc and s.mnc then
-        want_plmn = tostring(s.mcc) .. tostring(s.mnc)
-      end
+  for _, s in ipairs(rows_of(sims, "sims")) do
+    if tostring(s.slot) == tostring(slot) and s.mcc and s.mnc then
+      want_plmn = tostring(s.mcc) .. tostring(s.mnc)
     end
   end
   local sub_id, plmn, matched = resolve_sub_id(want_plmn)
@@ -291,7 +428,7 @@ function M.get_bands(args)
   -- return; get_feature_config below DOES want bus. (Verified on-box 2026-07-17.)
   local supported = { LTE = {}, nsa = {}, sa = {} }
   local info = ucall("cellular.modem", "info", {})
-  local modem = info and info.modems and info.modems[1]
+  local modem = first_modem(info)
   if modem and modem.band then
     supported.LTE = modem.band.LTE or {}
     supported.nsa = modem.band["NR-NSA"] or {}
@@ -373,6 +510,109 @@ function M.get_bands(args)
       mode = mode_pref,         -- AUTO | NR5G | LTE — the RAT gate (from AT mode_pref)
       lock = lock,              -- { active, rat, pci, freq, band } — network-type lock
     },
+  }
+end
+
+-- READ: one normalized radio snapshot for the page.
+--
+-- The Vue page prefers GL's websocket store (cellular.modems_* / networks_* /
+-- sims_*). On firmware 4.10.4 that store lost two things the page was reading
+-- (issue #10): cellular.network info no longer carries cell_info (it is a
+-- separate cell_info {bus,slot} method), and cellular.sims_status can arrive
+-- empty while `ubus call cellular.sim status` still has the slots.
+--
+-- This returns the pre-4.10.4 shape either firmware actually has:
+--   modem.current_sim_slot, sims[].status (0/5/6), networks[].cell_info,
+--   networks[].status (connection enum, 0 = connected).
+-- `registered` is the active SIM's status == 6. RSRP is NOT registration —
+-- a serving-cell reading can be present while the SIM is still searching,
+-- and on 4.10.4 it is absent while the SIM is registered.
+function M.get_radio(args)
+  local modem_st = first_modem(ucall("cellular.modem", "status", {})) or {}
+  local modem_info = first_modem(ucall("cellular.modem", "info", {})) or {}
+  local bus = modem_info.bus or modem_st.bus
+  local slot = modem_st.current_sim_slot
+  local modem = {
+    bus = bus,
+    name = modem_info.name,
+    type = modem_info.type,
+    band = modem_info.band,
+    supports_ip_type = modem_info.supports_ip_type,
+    current_sim_slot = slot,
+  }
+
+  local sims = merge_sims(
+    rows_of(ucall("cellular.sim", "info", {}), "sims"),
+    rows_of(ucall("cellular.sim", "status", {}), "sims"))
+
+  local nets = rows_of(ucall("cellular.network", "info", {}), "networks")
+  local links = rows_of(ucall("cellular.network", "status", {}), "networks")
+  local link_by = {}
+  for _, n in ipairs(links) do
+    if n.slot ~= nil then link_by[tostring(n.slot)] = n end
+  end
+
+  local fetched
+  local active_inline
+  for _, n in ipairs(nets) do
+    if tostring(n.slot) == tostring(slot) then active_inline = n.cell_info end
+  end
+  -- 4.8 has no cell_info method (ucall → nil) and keeps the inline cell.
+  -- 4.10 answers with signal:[] even when unregistered; that is a real
+  -- payload and must not be discarded.
+  if slot ~= nil and not cell_has_metrics(active_inline) then
+    local q = { slot = num(slot) or slot }
+    if bus ~= nil then q.bus = bus end
+    local raw = ucall("cellular.network", "cell_info", q)
+    if is_cell_payload(raw) then fetched = cell_from_payload(raw) end
+  end
+
+  local out_nets, seen = {}, {}
+  for _, n in ipairs(nets) do
+    seen[tostring(n.slot)] = true
+    local cell = n.cell_info
+    if tostring(n.slot) == tostring(slot) and fetched and not cell_has_metrics(cell) then
+      cell = fetched
+    end
+    out_nets[#out_nets + 1] = {
+      slot = n.slot,
+      bus = n.bus or bus,
+      status = link_status(link_by, n.slot, n.status),
+      cell_info = cell,
+    }
+  end
+  if slot ~= nil and not seen[tostring(slot)] and (fetched or link_by[tostring(slot)]) then
+    seen[tostring(slot)] = true
+    out_nets[#out_nets + 1] = {
+      slot = slot,
+      bus = bus,
+      status = link_status(link_by, slot, nil),
+      cell_info = fetched,
+    }
+  end
+  for _, n in ipairs(links) do
+    if n.slot ~= nil and not seen[tostring(n.slot)] then
+      seen[tostring(n.slot)] = true
+      out_nets[#out_nets + 1] = {
+        slot = n.slot,
+        bus = n.bus or bus,
+        status = num(n.status),
+        cell_info = nil,
+      }
+    end
+  end
+
+  local reg_code
+  for _, s in ipairs(sims) do
+    if tostring(s.slot) == tostring(slot) then reg_code = s.status end
+  end
+
+  return {
+    modem = modem,
+    sims = arr(sims),
+    networks = arr(out_nets),
+    -- status 6 is GL's "registered". Never inferred from rsrp / cell_info.
+    registered = (reg_code == 6),
   }
 end
 

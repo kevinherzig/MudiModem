@@ -226,6 +226,182 @@ test('anchors on the ACTIVE (selected) SIM, never borrows the other slot', () =>
   assert.doesNotMatch(txt, /LTE FDD/, 'must NOT show slot-2 cell');
 });
 
+// Firmware 4.10.4 (issue #10): network info no longer carries cell_info, and
+// the sims_status publication can arrive empty. get_radio normalizes the ubus
+// reads back into the shape these computeds already understand. RSRP is not
+// registration — status 6 is.
+const FW4104 = {
+  'cellular.modems_info': { modems: [{ bus: 'cpu', name: 'RG650V-NA', type: 0 }] },
+  'cellular.modems_status': { modems: [{ bus: 'cpu', current_sim_slot: 1 }] },
+  'cellular.networks_info': { networks: [
+    { slot: 1, bus: 'cpu' },
+    { slot: 2, bus: 'cpu' }
+  ] },
+  'cellular.sims_info': {},
+  'cellular.sims_status': {}
+};
+const RADIO_4104 = {
+  modem: { bus: 'cpu', name: 'RG650V-NA', type: 0, current_sim_slot: 1 },
+  registered: true,
+  sims: [
+    { slot: 1, status: 6, carrier: 'T-Mobile', mcc: '310', mnc: '260',
+      iccid: '8901', apn: 'fast.t-mobile.com' },
+    { slot: 2, status: 0 }
+  ],
+  networks: [
+    { slot: 1, bus: 'cpu', status: 0, cell_info: {
+      id: 'DF30C', band: 71, mode: 'NR5G-SA', rsrp: -97, rsrq: -11, sinr: 8,
+      rsrp_level: 4, sinr_level: 4, rsrq_level: 3,
+      dl_bandwidth: '20MHz', tx_channel: 126490 } },
+    { slot: 2, bus: 'cpu', status: 2 }
+  ]
+};
+
+test('registration is SIM status 6, not the presence of RSRP', () => {
+  const c = loadChunk();
+  const searching = JSON.parse(JSON.stringify(LIVE));
+  searching['cellular.sims_status'].sims[0].status = 5;   // searching, but a cell is published
+  const vm = makeVm(c, searching);
+  assert.strictEqual(vm.activeRegistered, false, 'RSRP does not prove registration');
+  assert.strictEqual(vm.hasData, true, 'the strip can still show the reading');
+  vm.tab = 'sim';
+  const txt = textOf(c.render.call(vm, h));
+  assert.match(txt, /Not registered/, 'slot badge follows status 5');
+});
+
+test('status 6 with no cell_info is registered, not the empty-strip banner', () => {
+  const c = loadChunk();
+  const S = {
+    'cellular.modems_info': LIVE['cellular.modems_info'],
+    'cellular.modems_status': LIVE['cellular.modems_status'],
+    'cellular.networks_info': { networks: [{ slot: '1', bus: 'cpu' }, { slot: '2', bus: 'cpu' }] },
+    'cellular.sims_info': LIVE['cellular.sims_info'],
+    'cellular.sims_status': { sims: [
+      { slot: '1', carrier: 'T-Mobile', status: 6 },
+      { slot: '2', status: 0 }
+    ] }
+  };
+  const vm = makeVm(c, S);
+  assert.strictEqual(vm.activeRegistered, true);
+  assert.strictEqual(vm.hasData, false);
+  const txt = textOf(c.render.call(vm, h));
+  assert.match(txt, /SIM 1 is registered, but signal readings are not in yet/);
+  assert.match(txt, /T-Mobile/);
+  assert.doesNotMatch(txt, /not registered/);
+});
+
+test('a numeric-string SIM status still counts as registered', () => {
+  const c = loadChunk();
+  const S = JSON.parse(JSON.stringify(LIVE));
+  S['cellular.sims_status'].sims[0].status = '6';
+  S['cellular.sims_status'].sims[1].status = '5';
+  const vm = makeVm(c, S);
+  assert.strictEqual(vm.activeRegistered, true);
+  assert.strictEqual(vm.slotCards[0].reg, 6);
+  assert.strictEqual(vm.slotCards[0].present, true);
+  assert.strictEqual(vm.slotCards[1].present, true);
+  assert.strictEqual(vm.slotCards[1].reg, 5);
+});
+
+test('4.10.4: empty sims_status + cell_info-less network use the get_radio snapshot', () => {
+  const c = loadChunk();
+  const vm = makeVm(c, FW4104);
+  assert.strictEqual(vm.wsNeedsRadio(), true, 'websocket is missing SIM status');
+  assert.strictEqual(vm.activeRegistered, false, 'unknown status is not registration');
+  assert.strictEqual(vm.slotCards[0].present, false, 'both slots empty before the snapshot');
+  assert.strictEqual(vm.slotCards[1].present, false);
+  vm.radio = RADIO_4104;
+  assert.strictEqual(vm.activeRegistered, true);
+  assert.strictEqual(String(vm.activeSlot), '1');
+  assert.strictEqual(vm.slotCards[0].present, true);
+  assert.strictEqual(vm.slotCards[0].carrier, 'T-Mobile');
+  assert.strictEqual(vm.slotCards[0].selected, true);
+  assert.strictEqual(vm.slotCards[0].data, true, 'link status 0 is carrying data');
+  assert.strictEqual(vm.slotCards[1].present, false, 'slot 2 stays Empty');
+  assert.strictEqual(vm.serving.rsrp, -97);
+  assert.strictEqual(vm.serving.id, 'DF30C');
+  vm.tab = 'sim';
+  const txt = textOf(c.render.call(vm, h));
+  assert.match(txt, /-97/, 'strip shows the cell_info RSRP');
+  assert.match(txt, /n71/);
+  assert.match(txt, /T-Mobile/);
+  assert.match(txt, /Empty/);
+  assert.doesNotMatch(txt, /not registered/);
+});
+
+test('4.10.4: websocket cell wins over a conflicting get_radio cell', () => {
+  const c = loadChunk();
+  const vm = makeVm(c, LIVE);
+  vm.radio = {
+    modem: { bus: 'cpu', current_sim_slot: '2' },
+    sims: [{ slot: '2', status: 6, carrier: 'AT&T' }],
+    networks: [{ slot: '2', bus: 'cpu', status: 0,
+      cell_info: { rsrp: -50, band: 66, mode: 'LTE', id: 'OTHER' } }]
+  };
+  assert.strictEqual(vm.wsNeedsRadio(), false, 'a complete 4.8 store does not poll');
+  assert.strictEqual(String(vm.activeSlot), '1');
+  assert.strictEqual(vm.serving.rsrp, '-101');
+  assert.strictEqual(vm.serving.id, '187461035');
+  const txt = textOf(c.render.call(vm, h));
+  assert.doesNotMatch(txt, /-50/);
+});
+
+test('flat modem websocket (no .modems wrapper) still resolves the active slot', () => {
+  const c = loadChunk();
+  const S = {
+    'cellular.modems_info': { bus: 'cpu', name: 'RG650V-NA', type: 0 },
+    'cellular.modems_status': { bus: 'cpu', current_sim_slot: '1' },
+    'cellular.networks_info': { networks: [{ slot: '1', bus: 'cpu', cell_info: {
+      band: 71, mode: 'NR5G-SA', rsrp: '-101', rsrp_level: 3 } }] },
+    'cellular.sims_info': { sims: [{ slot: '1', mcc: '310', mnc: '260' }] },
+    'cellular.sims_status': { sims: [{ slot: '1', status: '6', carrier: 'T-Mobile' }] }
+  };
+  const vm = makeVm(c, S);
+  assert.strictEqual(vm.wsNeedsRadio(), false);
+  assert.strictEqual(String(vm.activeSlot), '1');
+  assert.strictEqual(vm.activeRegistered, true);
+  assert.match(textOf(c.render.call(vm, h)), /-101/);
+});
+
+test('get_radio is polled only when the websocket cannot answer', async () => {
+  const c = loadChunk();
+  const live = makeVm(c, LIVE);
+  const liveCalls = stubAxios([RADIO_4104]);
+  try {
+    const skipped = await live.fetchRadio();
+    assert.strictEqual(skipped, null);
+    assert.strictEqual(liveCalls.length, 0, '4.8 store must not call get_radio');
+    assert.strictEqual(live.radio, null);
+  } finally { unstubRpc(); }
+
+  const vm = makeVm(c, FW4104);
+  const calls = stubAxios([RADIO_4104]);
+  try {
+    const res = await vm.fetchRadio();
+    assert.strictEqual(calls.length, 1);
+    assert.strictEqual(calls[0].method, 'get_radio');
+    assert.deepStrictEqual(calls[0].params, {});
+    assert.strictEqual(res.registered, true);
+    assert.strictEqual(vm.activeRegistered, true);
+    assert.strictEqual(vm.serving.rsrp, -97);
+  } finally { unstubRpc(); }
+});
+
+test('radio poll arms on an incomplete store and clears on stop', () => {
+  const c = loadChunk();
+  const vm = makeVm(c, FW4104);
+  stubAxios([RADIO_4104]);
+  try {
+    vm.startRadioPoll();
+    assert.ok(vm.radioTimer, 'poll armed when the websocket is incomplete');
+    vm.stopRadioPoll();
+    assert.strictEqual(vm.radioTimer, null);
+  } finally {
+    vm.stopRadioPoll();
+    unstubRpc();
+  }
+});
+
 test('shows the active SIM when it IS registered, with carrier label', () => {
   const c = loadChunk();
   const vm = makeVm(c, LIVE);   // slot 1 = T-Mobile n71, registered
@@ -1161,6 +1337,32 @@ test('slotCards: roaming honesty — home PLMN vs serving carrier', () => {
 test('slotCards: apn_list is deduplicated', () => {
   const vm = makeVm(loadChunk(), SPLIT);
   assert.deepEqual(vm.slotCards[0].apnList, ['h2g2', 'fast.t-mobile.com', 'gigsky']);
+});
+
+test('slotCards: websocket identity plus get_radio status when sims_status is empty', () => {
+  const c = loadChunk();
+  const S = JSON.parse(JSON.stringify(FW4104));
+  S['cellular.sims_info'] = { sims: [
+    { slot: 1, mcc: '310', mnc: '260', iccid: '8901', imsi: '310260000000001' }
+  ] };
+  const vm = makeVm(c, S);
+  vm.radio = {
+    modem: { bus: 'cpu', current_sim_slot: 1 },
+    sims: [{ slot: 1, status: 6, carrier: 'T-Mobile' }, { slot: 2, status: 0 }],
+    networks: [{ slot: 1, status: 0 }]
+  };
+  const [s1, s2] = vm.slotCards;
+  assert.equal(s1.present, true);
+  assert.equal(s1.iccid, '8901', 'identity stays on the websocket row');
+  assert.equal(s1.home, 'T-Mobile US');
+  assert.equal(s1.carrier, 'T-Mobile');
+  assert.equal(s1.reg, 6);
+  assert.equal(s1.data, true);
+  assert.equal(s2.present, false);
+  vm.tab = 'sim';
+  const txt = textOf(c.render.call(vm, h));
+  assert.match(txt, /T-Mobile/);
+  assert.match(txt, /Empty/);
 });
 
 test('slotCards: empty slot degrades to blanks, unknown PLMN to mcc-mnc', () => {
