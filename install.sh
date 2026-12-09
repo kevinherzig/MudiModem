@@ -20,6 +20,18 @@ case "$MODEL" in
   *) echo "REFUSING: this is not a GL-E5800 (got: '${MODEL:-unknown}')" >&2; exit 1 ;;
 esac
 
+# Previous code, before this install overwrites it. A keep-settings FOTA does
+# not preserve the root home directory, so the snapshot lives under
+# /etc/mudimodem/rollback (keep.d). A failure here must not abort the install.
+echo "snapshotting the installed files:"
+grab src/sbin/mudimodem-rollback
+if sh "$tmp" snapshot; then
+  echo "  /etc/mudimodem/rollback"
+else
+  echo "  snapshot failed; continuing" >&2
+fi
+rm -f "$tmp"
+
 fetch() { curl -fsSL "$BASE/$1"; }   # curl -f => nonzero on HTTP error => set -e aborts
 
 # Fetch a source file to a temp path first, so a mid-stream curl failure can't
@@ -67,10 +79,18 @@ echo "installing speedtest runner + scheduler:"
 cp_install tools/mudimodem-speedtest.py      /usr/lib/mudimodem/mudimodem-speedtest.py 0755
 cp_install src/sbin/mudimodem-speedtestd     /usr/sbin/mudimodem-speedtestd           0755
 cp_install src/etc/init.d/mudimodem-speedtestd /etc/init.d/mudimodem-speedtestd       0755
+# The guard has to be on disk before the python services restart: their
+# start_service defers when the interpreter is missing. Installing the
+# script here (not only inside the LCD block) covers a panel-less box.
+# `install` (the opkg step) stays in the LCD block so numpy is not pulled
+# onto a router with no front panel.
+cp_install src/sbin/mudimodem-lcddeps        /usr/sbin/mudimodem-lcddeps              0755
+cp_install src/sbin/mudimodem-rollback       /usr/sbin/mudimodem-rollback             0755
 # Scheduler is off-by-default in its config; enable the service so a user who
 # turns scheduling on later doesn't need a separate enable step (matches deploy).
+# NO_HEAL: do not background a heal beside the later `lcddeps install` opkg.
 /etc/init.d/mudimodem-speedtestd enable  2>/dev/null || true
-/etc/init.d/mudimodem-speedtestd restart 2>/dev/null || true
+MUDIMODEM_NO_HEAL=1 /etc/init.d/mudimodem-speedtestd restart 2>/dev/null || true
 echo "  speedtest installed + scheduler (re)started"
 
 echo "installing watchdog + validator + backend:"
@@ -89,7 +109,7 @@ echo "installing history collector service:"
 cp_install src/sbin/mudimodem-collectd        /usr/sbin/mudimodem-collectd    0755
 cp_install src/etc/init.d/mudimodem-collectd  /etc/init.d/mudimodem-collectd  0755
 /etc/init.d/mudimodem-collectd enable  2>/dev/null || true
-/etc/init.d/mudimodem-collectd restart 2>/dev/null || true
+MUDIMODEM_NO_HEAL=1 /etc/init.d/mudimodem-collectd restart 2>/dev/null || true
 echo "  collector enabled + started"
 
 echo "installing battery charge limit:"
@@ -130,10 +150,8 @@ if [ "$lcd_geom" = "240,320" ]; then
   fi
   # renderer python deps. The list, the --nodeps pillow rule and the libtiff6
   # ordering all live in mudimodem-lcddeps, which the init scripts also call to
-  # self-heal after a firmware upgrade wipes site-packages. Keeping the recipe in
-  # one place is the point: an install-path/boot-path drift is what silently
-  # broke the panel after the 4.10 FOTA.
-  cp_install src/sbin/mudimodem-lcddeps /usr/sbin/mudimodem-lcddeps 0755
+  # self-heal after a firmware upgrade wipes site-packages. The script itself
+  # was installed above, including on a panel-less box. This is the opkg step.
   /usr/sbin/mudimodem-lcddeps install || true
   # DEFAULT OFF: the renderer seizes /dev/fb0 from gl_screen. It is enabled only
   # from the admin "LCD Display" tab — do NOT enable or start it here.
@@ -163,6 +181,8 @@ for p in \
   /usr/sbin/mudimodem-revert \
   /usr/sbin/mudimodem-selfupdate \
   /usr/sbin/mudimodem-lcddeps \
+  /usr/sbin/mudimodem-rollback \
+  /etc/mudimodem/rollback \
   /usr/share/gl-validator.d/mudimodem.lua \
   /usr/lib/oui-httpd/rpc/mudimodem \
   /usr/sbin/mudimodem-collectd \

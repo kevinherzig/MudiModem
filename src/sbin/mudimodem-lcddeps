@@ -35,18 +35,32 @@
 # at first boot, which `heal` handles by waiting for it.
 #
 # This script is the SINGLE SOURCE OF TRUTH for the dependency list. install.sh
-# and the two init scripts all call it, so the list cannot drift between the
+# and the init scripts all call it, so the list cannot drift between the
 # install path and the boot path.
+#
+# It is also the boot gate for every Python procd service, not only the panel.
+# mudimodem-collectd and mudimodem-speedtestd need the interpreter and the
+# stdlib, not numpy. After a keep-settings FOTA those two were enabled, exec'd
+# /usr/bin/python3, exited 127, and procd's default respawn (5 tries) gave up
+# before this script's heal had reinstalled Python (4.10.2 -> 4.10.4, 1.8.3).
+# `check-runtime` is that narrower probe. `heal` starts every enabled service
+# that can now run: the collector and the scheduler once the runtime sentinel
+# prints, the panel only once the LCD imports do.
 #
 # USAGE
 #   mudimodem-lcddeps check          # exit 0 only if python prints SENTINEL
 #                                    # after the LCD imports. Silent. No network.
+#   mudimodem-lcddeps check-runtime  # exit 0 only if the interpreter prints
+#                                    # SENTINEL after the stdlib imports. No
+#                                    # numpy/evdev/PIL. Silent. No network.
 #   mudimodem-lcddeps install        # install what is missing; do NOT touch services.
 #   mudimodem-lcddeps heal           # wait for network, install, then start the services.
 #
-# `heal` is what the init scripts spawn (detached) when `check` fails at boot.
+# `heal` is what the init scripts spawn (detached) when their probe fails at boot.
 # A failed probe reinstalls the interpreter itself (python3-base, libpython3-*,
 # python3-light), not only the LCD module packages, then re-verifies.
+# A box with no LCD init scripts gets the runtime packages only — numpy stays
+# uninstalled there (it is ~26 MB, and keep.d is the wrong place for it).
 
 set -u
 
@@ -128,9 +142,30 @@ wanted_packages() {
     echo "$out"
 }
 
-missing_packages() {
+# Interpreter only. collectd and speedtestd import stdlib; they must not pull
+# numpy onto a box that has no front panel.
+runtime_packages() {
+    lib=$(libpython_pkg)
+    seen=" "
     out=""
-    for p in $(wanted_packages); do
+    for p in "$lib" $PY_CORE; do
+        case "$seen" in
+            *" $p "*) continue ;;
+        esac
+        seen="$seen$p "
+        out="$out $p"
+    done
+    echo "$out"
+}
+
+missing_packages() {
+    scope=${1:-full}
+    list=$(wanted_packages)
+    if [ "$scope" = runtime ]; then
+        list=$(runtime_packages)
+    fi
+    out=""
+    for p in $list; do
         pkg_installed "$p" || out="$out $p"
     done
     echo "$out"
@@ -142,6 +177,13 @@ missing_packages() {
 # import. A dead interpreter prints nothing (ash ran an empty script). The
 # exit status is ignored on purpose.
 probe_out() {
+    # "runtime" skips the LCD modules. The same program still requires the
+    # sentinel, so a zero-byte interpreter (ash re-exec, exit 0, no stdout)
+    # fails this probe too.
+    mods=$MODULES
+    if [ "${1:-}" = runtime ]; then
+        mods=""
+    fi
     # shellcheck disable=SC2086
     python3 -c '
 import sys
@@ -186,15 +228,38 @@ if bad:
     sys.exit(1)
 sys.stdout.write(sentinel + "\n")
 sys.stdout.flush()
-' "$SENTINEL" $MODULES 2>/dev/null || true
+' "$SENTINEL" $mods 2>/dev/null || true
 }
 
 modules_ok() {
     [ "$(probe_out)" = "$SENTINEL" ]
 }
 
+runtime_ok() {
+    [ "$(probe_out runtime)" = "$SENTINEL" ]
+}
+
+# name:START — START must match the init script and the S${START}name symlink.
+# Only enabled services are started, so a heal triggered by the collector
+# cannot seize the panel when the LCD services are installed but off.
+PYTHON_SERVICES="mudimodem-collectd:95 mudimodem-speedtestd:96"
+LCD_SERVICES="mudi-watch:98 mudi:99"
+
 do_check() {
     out=$(probe_out)
+    if [ "$out" = "$SENTINEL" ]; then
+        return 0
+    fi
+    if [ -z "$out" ]; then
+        echo "python-runtime"
+    else
+        printf '%s\n' "$out"
+    fi
+    return 1
+}
+
+do_check_runtime() {
+    out=$(probe_out runtime)
     if [ "$out" = "$SENTINEL" ]; then
         return 0
     fi
@@ -227,7 +292,11 @@ install_pkgs() {
 }
 
 probe_failure() {
-    still=$(probe_out)
+    if [ "${1:-full}" = runtime ]; then
+        still=$(probe_out runtime)
+    else
+        still=$(probe_out)
+    fi
     [ -n "$still" ] || still="python-runtime"
     # echo without quotes collapses the module-name lines to one log line,
     # matching the pre-sentinel message.
@@ -235,51 +304,92 @@ probe_failure() {
     log "ERROR: still cannot import:$(echo $still | sed 's/^/ /')"
 }
 
+scope_ok() {
+    if [ "$1" = runtime ]; then
+        runtime_ok
+    else
+        modules_ok
+    fi
+}
+
 do_install() {
+    scope=${1:-full}
+    [ "$scope" = runtime ] || scope=full
     force=""
-    miss=$(missing_packages)
+    miss=$(missing_packages "$scope")
     if [ -z "$(echo "$miss" | tr -d ' ')" ]; then
-        if modules_ok; then
-            log "all LCD packages already installed"
+        if scope_ok "$scope"; then
+            if [ "$scope" = runtime ]; then
+                log "Python runtime already installed"
+            else
+                log "all LCD packages already installed"
+            fi
             return 0
         fi
         # opkg's status DB and the files have diverged: every package is
         # marked installed, yet the sentinel never appeared. That is both
         # "site-packages wiped but the DB survived" and "python3.11 is a
         # zero-byte file". Trusting the DB would return success and hand
-        # the panel straight back to the crash loop. Reinstall the runtime
-        # and the LCD set — the files are the truth.
-        log "opkg reports all packages present but Python did not confirm LCD imports — forcing reinstall"
-        miss=$(wanted_packages)
+        # the service straight back to the crash loop. Reinstall — the
+        # files are the truth. Runtime scope reinstalls the interpreter
+        # only; full scope reinstalls that plus the LCD modules.
+        if [ "$scope" = runtime ]; then
+            log "opkg reports the Python runtime present but it did not confirm — forcing reinstall"
+            miss=$(runtime_packages)
+        else
+            log "opkg reports all packages present but Python did not confirm LCD imports — forcing reinstall"
+            miss=$(wanted_packages)
+        fi
         force="--force-reinstall"
     fi
-    log "installing LCD packages:$miss"
+    if [ "$scope" = runtime ]; then
+        log "installing Python runtime:$miss"
+    else
+        log "installing LCD packages:$miss"
+    fi
     opkg update >/dev/null 2>&1 || log "opkg update failed (continuing; cache may be usable)"
     # shellcheck disable=SC2086
     install_pkgs $miss
-    if modules_ok; then
-        log "all LCD modules import OK"
+    if scope_ok "$scope"; then
+        if [ "$scope" = runtime ]; then
+            log "Python runtime OK"
+        else
+            log "all LCD modules import OK"
+        fi
         return 0
     fi
     if [ -n "$force" ]; then
-        probe_failure
+        probe_failure "$scope"
         return 1
     fi
     # The packages that were missing are now installed, and the sentinel
     # still did not appear. Typical cause: numpy was gone AND the
     # interpreter/stdlib is damaged, so the first pass never replaced
-    # python3-base. Reinstall the whole set once, then re-verify.
-    log "LCD imports still unconfirmed after install — reinstalling the Python runtime"
+    # python3-base. Reinstall the scope once, then re-verify.
+    if [ "$scope" = runtime ]; then
+        log "Python runtime still unconfirmed after install — reinstalling it"
+        miss=$(runtime_packages)
+    else
+        log "LCD imports still unconfirmed after install — reinstalling the Python runtime"
+        miss=$(wanted_packages)
+    fi
     force="--force-reinstall"
-    miss=$(wanted_packages)
-    log "installing LCD packages:$miss"
+    if [ "$scope" = runtime ]; then
+        log "installing Python runtime:$miss"
+    else
+        log "installing LCD packages:$miss"
+    fi
     # shellcheck disable=SC2086
     install_pkgs $miss
-    if modules_ok; then
-        log "all LCD modules import OK"
+    if scope_ok "$scope"; then
+        if [ "$scope" = runtime ]; then
+            log "Python runtime OK"
+        else
+            log "all LCD modules import OK"
+        fi
         return 0
     fi
-    probe_failure
+    probe_failure "$scope"
     return 1
 }
 
@@ -298,8 +408,33 @@ wait_for_network() {
     return 1
 }
 
+lcd_wanted() {
+    [ -x /etc/init.d/mudi ] || [ -x /etc/init.d/mudi-watch ]
+}
+
+# $1 is "name:START". Enabled means rc.common's `enabled`, with the boot
+# symlink as a fallback (OpenWrt 23.05 on firmware 4.8 and 4.10).
+svc_enabled() {
+    svc=${1%%:*}
+    startn=${1##*:}
+    init="/etc/init.d/$svc"
+    [ -x "$init" ] || return 1
+    if "$init" enabled >/dev/null 2>&1; then
+        return 0
+    fi
+    [ -x "/etc/rc.d/S${startn}${svc}" ]
+}
+
+start_list() {
+    for spec in $1; do
+        svc_enabled "$spec" || continue
+        svc=${spec%%:*}
+        "/etc/init.d/$svc" start >/dev/null 2>&1 || log "WARN: $svc start returned nonzero"
+    done
+}
+
 do_heal() {
-    # Serialize: both init scripts can trigger a heal in the same boot, and two
+    # Serialize: every python init can trigger a heal in the same boot, and two
     # concurrent opkg runs corrupt the status database.
     if command -v flock >/dev/null 2>&1; then
         exec 9>"$LOCK" 2>/dev/null && flock -n 9 || { log "another heal is running; deferring"; return 0; }
@@ -310,30 +445,62 @@ do_heal() {
         return 1
     fi
 
-    do_check >/dev/null && { log "nothing to heal"; return 0; }
+    need_runtime=0
+    runtime_ok || need_runtime=1
+    need_lcd=0
+    if lcd_wanted; then
+        do_check >/dev/null || need_lcd=1
+    fi
+    if [ "$need_runtime" -eq 0 ] && [ "$need_lcd" -eq 0 ]; then
+        log "nothing to heal"
+        return 0
+    fi
 
-    log "LCD python did not confirm imports — healing"
+    if [ "$need_lcd" -eq 1 ]; then
+        log "python did not confirm imports — healing"
+    else
+        log "Python runtime did not confirm — healing"
+    fi
     if ! wait_for_network; then
         log "ERROR: no package feed reachable after 10 min; giving up for this boot"
         : > "$STAMP"
         return 1
     fi
 
-    if ! do_install; then
+    # Full install covers the runtime. A panel-less box must not gain numpy.
+    if [ "$need_lcd" -eq 1 ]; then
+        do_install full || true
+    elif [ "$need_runtime" -eq 1 ]; then
+        do_install runtime || true
+    fi
+
+    # procd already gave up on the services that deferred at boot. Start the
+    # ones whose probe now passes. Do this even when the LCD half failed:
+    # the collector only needs the interpreter.
+    if runtime_ok; then
+        log "starting python services"
+        start_list "$PYTHON_SERVICES"
+    fi
+    if [ "$need_lcd" -eq 1 ] && do_check >/dev/null; then
+        log "starting LCD services"
+        start_list "$LCD_SERVICES"
+    fi
+
+    if [ "$need_lcd" -eq 1 ] && ! do_check >/dev/null; then
         : > "$STAMP"
         return 1
     fi
-
-    # Only now bring the panel up. Starting earlier just re-enters the crash loop.
-    log "starting LCD services"
-    /etc/init.d/mudi-watch start 2>/dev/null
-    /etc/init.d/mudi start 2>/dev/null
+    if ! runtime_ok; then
+        : > "$STAMP"
+        return 1
+    fi
     return 0
 }
 
 case "${1:-check}" in
-    check)   do_check ;;
-    install) do_install ;;
-    heal)    do_heal ;;
-    *)       echo "usage: ${0##*/} {check|install|heal}" >&2; exit 2 ;;
+    check)         do_check ;;
+    check-runtime) do_check_runtime ;;
+    install)       do_install full ;;
+    heal)          do_heal ;;
+    *)             echo "usage: ${0##*/} {check|check-runtime|install|heal}" >&2; exit 2 ;;
 esac

@@ -1,0 +1,198 @@
+#!/bin/sh
+# On-device rollback snapshots for a MudiModem deploy or install.
+#
+# abfota_update start-fota -k copies only paths listed in /lib/upgrade/keep.d,
+# and only under /etc /usr /lib /bin /sbin /data /var. /root is the root user's
+# home. It is not in that set, so a rollback tree left there is gone after the
+# next keep-settings FOTA (seen 4.10.2 -> 4.10.4). This script is the supported
+# place: /etc/mudimodem/rollback, which keep.d already covers via /etc/mudimodem/
+# and lists explicitly.
+#
+# The repo's install.sh and tools/deploy.sh never wrote under /root. What the
+# 4.10.4 upgrade deleted was an on-device tree. If one of the names below is
+# still present (this boot has not been a FOTA since it was written), snapshot
+# moves it here before the next upgrade. It does not touch anything else in
+# /root — not authorized_keys, not unrelated files.
+#
+# Snapshots are the previous *code* (sbin, inits, the rpc plugin, the small
+# helpers). Not the UI chunks (those already live in /usr/share/mudimodem,
+# which keep.d restores) and not history / speedtest results / user json
+# (those are live state, already under /etc/mudimodem, and can be large).
+# Two snapshots are kept. A single file over MAX_FILE bytes is skipped.
+# A legacy tree over MAX_TREE_KB is left where it is and logged.
+#
+#   mudimodem-rollback snapshot
+#   mudimodem-rollback prune
+#
+# Env (tests): MUDIMODEM_ROLLBACK_DIR, MUDIMODEM_ROLLBACK_KEEP,
+# MUDIMODEM_ROLLBACK_MAX_FILE, MUDIMODEM_ROLLBACK_MAX_TREE_KB,
+# MUDIMODEM_ROLLBACK_LIST (file, one path per line),
+# MUDIMODEM_ROLLBACK_LEGACY_BASE (default /root).
+set -u
+
+DIR=${MUDIMODEM_ROLLBACK_DIR:-/etc/mudimodem/rollback}
+KEEP=${MUDIMODEM_ROLLBACK_KEEP:-2}
+MAX_FILE=${MUDIMODEM_ROLLBACK_MAX_FILE:-262144}
+MAX_TREE_KB=${MUDIMODEM_ROLLBACK_MAX_TREE_KB:-1536}
+LEGACY_BASE=${MUDIMODEM_ROLLBACK_LEGACY_BASE:-/root}
+
+log() { echo "mudimodem-rollback: $*"; }
+
+default_files() {
+    cat <<'EOF'
+/usr/sbin/mudimodem-collectd
+/usr/sbin/mudimodem-speedtestd
+/usr/sbin/mudimodem-revert
+/usr/sbin/mudimodem-selfupdate
+/usr/sbin/mudimodem-lcddeps
+/usr/sbin/mudimodem-rollback
+/usr/bin/glbattlimit
+/usr/bin/mudi.py
+/usr/bin/mudi-watch.py
+/etc/init.d/mudimodem-collectd
+/etc/init.d/mudimodem-speedtestd
+/etc/init.d/glbattlimit
+/etc/init.d/mudi
+/etc/init.d/mudi-watch
+/etc/hotplug.d/i2c/20-glbattlimit
+/usr/lib/oui-httpd/rpc/mudimodem
+/usr/share/gl-validator.d/mudimodem.lua
+/usr/lib/mudimodem/mudimodem-at.py
+/usr/lib/mudimodem/mudimodem-lib
+/usr/lib/mudimodem/mudimodem-speedtest.py
+/etc/nginx/gl-conf.d/mudimodem.conf
+/lib/upgrade/keep.d/mudimodem
+/etc/mudimodem/version.json
+EOF
+}
+
+files_to_copy() {
+    if [ -n "${MUDIMODEM_ROLLBACK_LIST:-}" ]; then
+        # Missing list file is a test/setup error, not "nothing to copy".
+        [ -f "$MUDIMODEM_ROLLBACK_LIST" ] || {
+            log "ERROR: MUDIMODEM_ROLLBACK_LIST is not a file"
+            return 1
+        }
+        cat "$MUDIMODEM_ROLLBACK_LIST"
+        return 0
+    fi
+    default_files
+}
+
+# Timestamp-prefixed names sort oldest-first. Keep the newest $KEEP.
+prune_snapshots() {
+    [ -d "$DIR" ] || return 0
+    set --
+    for d in "$DIR"/*; do
+        [ -d "$d" ] || continue
+        set -- "$@" "$d"
+    done
+    [ "$#" -gt "$KEEP" ] || return 0
+    # `set --` does not sort. ls does, and the names are timestamp-prefixed.
+    old=$(ls -1d "$DIR"/*/ 2>/dev/null | sed 's|/$||' | sort | head -n "$(($# - KEEP))")
+    for d in $old; do
+        [ -d "$d" ] || continue
+        rm -rf "$d"
+        log "pruned $d"
+    done
+}
+
+# Move a leftover /root tree (or $LEGACY_BASE) under DIR. Names are explicit
+# so a directory that merely happens to sit in /root is not swept up.
+migrate_legacy() {
+    [ -d "$LEGACY_BASE" ] || return 0
+    base=$LEGACY_BASE
+    for d in \
+        "$base/mudimodem-rollback" \
+        "$base/mudimodem-backup" \
+        "$base/mudimodem-prev" \
+        "$base"/mudimodem-rollback-* \
+        "$base"/mudimodem-backup-* \
+        "$base"/mudimodem-prev-*
+    do
+        [ -d "$d" ] || continue
+        kb=$(du -sk "$d" 2>/dev/null | awk '{print $1}')
+        if [ -z "$kb" ] || [ "$kb" -gt "$MAX_TREE_KB" ]; then
+            log "leaving $d in place (${kb:-?}KB exceeds ${MAX_TREE_KB}KB)"
+            continue
+        fi
+        mkdir -p "$DIR"
+        mt=$(date -u -r "$d" '+%Y%m%dT%H%M%SZ' 2>/dev/null || date -u '+%Y%m%dT%H%M%SZ')
+        dest="$DIR/${mt}-legacy-$(basename "$d")"
+        n=2
+        while [ -e "$dest" ]; do
+            dest="$DIR/${mt}-legacy-$(basename "$d")-$n"
+            n=$((n + 1))
+        done
+        mv "$d" "$dest" || { log "ERROR: could not move $d"; continue; }
+        log "moved $d -> $dest"
+    done
+}
+
+snapshot() {
+    migrate_legacy
+    copied=0
+    skipped=0
+    stamp=$(date -u '+%Y%m%dT%H%M%SZ')
+    dest="$DIR/$stamp"
+    n=2
+    while [ -e "$dest" ]; do
+        dest="$DIR/${stamp}-$n"
+        n=$((n + 1))
+    done
+
+    list=$(files_to_copy) || return 1
+    # Build the tree only once something qualifies, so a first install does
+    # not leave an empty directory behind.
+    tmp=$(mktemp -d)
+    manifest="$tmp/MANIFEST"
+    {
+        echo "created=$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+        if [ -f /etc/mudimodem/version.json ]; then
+            echo "version=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /etc/mudimodem/version.json | head -n 1)"
+        fi
+    } > "$manifest"
+
+    for f in $list; do
+        case "$f" in
+            "$DIR"/*) echo "skip-rollback-dir $f" >> "$manifest"; skipped=$((skipped + 1)); continue ;;
+        esac
+        if [ -L "$f" ] || [ ! -f "$f" ]; then
+            continue
+        fi
+        sz=$(wc -c < "$f" | tr -d ' ')
+        if [ "$sz" -gt "$MAX_FILE" ]; then
+            echo "skip-large $f $sz" >> "$manifest"
+            skipped=$((skipped + 1))
+            continue
+        fi
+        rel=${f#/}
+        mkdir -p "$tmp/$(dirname "$rel")"
+        cp -p "$f" "$tmp/$rel"
+        echo "file $rel $sz" >> "$manifest"
+        copied=$((copied + 1))
+    done
+
+    if [ "$copied" -eq 0 ]; then
+        rm -rf "$tmp"
+        prune_snapshots
+        if [ "$skipped" -eq 0 ]; then
+            log "nothing to snapshot"
+        else
+            log "nothing copied ($skipped skipped)"
+        fi
+        return 0
+    fi
+
+    mkdir -p "$DIR" || return 1
+    mv "$tmp" "$dest" || { log "ERROR: could not move snapshot into $dest"; rm -rf "$tmp"; return 1; }
+    log "wrote $dest ($copied files)"
+    prune_snapshots
+    return 0
+}
+
+case "${1:-snapshot}" in
+    snapshot) snapshot ;;
+    prune)    prune_snapshots ;;
+    *)        echo "usage: ${0##*/} {snapshot|prune}" >&2; exit 2 ;;
+esac

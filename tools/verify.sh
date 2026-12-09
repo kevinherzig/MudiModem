@@ -42,6 +42,13 @@ print(sid)
 PY'
 }
 
+echo "0. local boot-order and rollback tests"
+sh test/lcddeps.test.sh
+sh test/pydeps-boot.test.sh
+sh test/rollback.test.sh
+sh test/test_install_wiring.sh
+echo "   local tests ok"
+
 echo "1. files present"
 ssh -o BatchMode=yes "root@$HOST" 'test -s /www/views/gl-sdk4-ui-mudimodem.common.js.gz' \
   || fail "chunk .gz missing"
@@ -501,11 +508,16 @@ ssh -o BatchMode=yes "root@$HOST" 'test -x /usr/sbin/mudimodem-lcddeps' \
   || fail "mudimodem-lcddeps missing or not executable"
 ssh -o BatchMode=yes "root@$HOST" 'grep -q /usr/sbin/mudimodem-lcddeps /lib/upgrade/keep.d/mudimodem' \
   || fail "mudimodem-lcddeps not in keep.d — it would not survive the next FOTA"
-for f in /etc/init.d/mudi /etc/init.d/mudi-watch; do
+for f in /etc/init.d/mudi /etc/init.d/mudi-watch \
+         /etc/init.d/mudimodem-collectd /etc/init.d/mudimodem-speedtestd; do
   ssh -o BatchMode=yes "root@$HOST" "test -f $f" || continue
   ssh -o BatchMode=yes "root@$HOST" "grep -q mudimodem-lcddeps $f" \
     || fail "$f does not gate procd on the dep check (post-FOTA crash loop returns)"
 done
+ssh -o BatchMode=yes "root@$HOST" 'grep -q check-runtime /etc/init.d/mudimodem-collectd && grep -q check-runtime /etc/init.d/mudimodem-speedtestd' \
+  || fail "collectd/speedtestd must defer on check-runtime (the interpreter), not the LCD module check"
+ssh -o BatchMode=yes "root@$HOST" 'test -x /usr/sbin/mudimodem-rollback && grep -q /etc/mudimodem/rollback/ /lib/upgrade/keep.d/mudimodem' \
+  || fail "rollback tool missing, or /etc/mudimodem/rollback/ is not in keep.d"
 # Stubbed behaviour test — installs nothing, touches no service.
 # Includes a no-op python3 (exit 0, no stdout) and an import failure:
 # check must require the sentinel, not the exit code.
