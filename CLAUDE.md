@@ -164,6 +164,7 @@ return { get_config = function(args) ... end, set_config = function(args) ... en
 | `/usr/share/oui/menu.d/mudimodem.json` | menu registration **+ `global_sockets`** (§2) — the read path |
 | `/usr/sbin/mudimodem-revert` | detached auto-revert watchdog + ssh panic-restore |
 | `/usr/sbin/mudimodem-lcddeps` | Python dep guard + post-FOTA self-heal (§9). **Single source of truth for the package list.** `check` is the LCD imports; `check-runtime` is the interpreter only. install.sh, the LCD inits, collectd, and speedtestd all call it |
+| `/usr/sbin/mudimodem-toggle` | Custom toggles helper: `<id> on`, `off` or `status` from `/etc/mudimodem/toggles.json` (user file, never written by install). on/off run detached from `set_toggle` with a hard timeout, lock + result in `/tmp/mudimodem/toggles/`; `get_toggles` runs `status` inline (3 s cap, max 8 entries) |
 | `/usr/sbin/mudimodem-rollback` | Deploy/install snapshot of the previous code under `/etc/mudimodem/rollback` (FOTA-kept, pruned to 2). Not `/root` |
 | `/www/mudimodem/at-library.json.gz` | community AT command library (§7a); static, axios-fetched |
 | `/usr/lib/mudimodem/mudimodem-at.py` | our own AT channel on `/dev/at_mdm0` (§7a); backend spawns it |
@@ -937,6 +938,14 @@ MudiModem/
   respawns before `mudimodem-lcddeps heal` has reinstalled the interpreter. `heal` then starts
   the enabled daemons; the panel still waits for the full LCD check. Stubbed in
   `test/lcddeps.test.sh` and `test/pydeps-boot.test.sh`. Not confirmed on hardware.
+- ✅ **Custom toggles (Config tab card).** Box-owner on/off switches from `/etc/mudimodem/toggles.json`.
+  The page sends only a validated id + `on`/`off`; commands are never accepted from or returned to
+  the browser. The id is checked in Lua and again in `mudimodem-toggle` before it reaches a
+  jsonfilter expression. Both parsers fail closed on bad JSON and duplicate ids. `set_toggle`
+  deletes the previous result, then launches the helper detached (like `self_update`); the page
+  polls `get_toggles` over `rpcSilent` until the entry is not busy and a result exists. Card is
+  hidden when the file is absent. Tests: `test/toggle.test.sh` (stubs jsonfilter off-box),
+  `test/backend-toggles.test.lua` (on box), `test/toggles-chunk.test.js`; verify.sh step 16.
 - ✅ **Deploy snapshots live under `/etc/mudimodem/rollback` (1.8.4).** Two newest code copies,
   large files skipped, `/root` is not a destination. `test/rollback.test.sh`. Not confirmed
   on hardware.
