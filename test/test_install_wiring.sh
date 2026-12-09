@@ -33,6 +33,18 @@ grep -q '/usr/sbin/mudimodem-selfupdate' uninstall.sh || fail "uninstall.sh must
 grep -q '/etc/mudimodem/version.json' install.sh      || fail "install.sh must place version.json"
 grep -q '/etc/mudimodem/version.json' uninstall.sh    || fail "uninstall.sh must list version.json (sysupgrade de-register)"
 
+# --- custom toggles: helper wired everywhere, user file never written ---
+grep -q 'src/sbin/mudimodem-toggle' install.sh       || fail "install.sh must install mudimodem-toggle"
+grep -q '/usr/sbin/mudimodem-toggle' uninstall.sh    || fail "uninstall.sh must remove mudimodem-toggle"
+grep -qxF '/usr/sbin/mudimodem-toggle' src/upgrade/keep.d/mudimodem || fail "keep.d must list mudimodem-toggle"
+grep -q 'src/sbin/mudimodem-toggle' tools/deploy.sh  || fail "deploy.sh must install mudimodem-toggle"
+grep -qxF '/usr/sbin/mudimodem-toggle' src/sbin/mudimodem-rollback || fail "rollback must snapshot mudimodem-toggle"
+for f in install.sh tools/deploy.sh uninstall.sh; do
+  # Only comments may mention it: no command line may write or delete it.
+  grep -v '^[[:space:]]*#' "$f" | grep -q 'toggles\.json' \
+    && fail "$f must never create, overwrite or remove /etc/mudimodem/toggles.json"
+done
+
 # --- speedtest (parity with deploy.sh) ---
 grep -q 'src/views/mudimodem-speedtest.js' install.sh || fail "install.sh must install speedtest chunk"
 grep -q 'src/menu/mudimodem-speedtest.json' install.sh || fail "install.sh must install speedtest menu"

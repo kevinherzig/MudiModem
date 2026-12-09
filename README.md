@@ -14,7 +14,7 @@ I also included another screen I created which will put a live graph display on 
 MudiModem is a tabbed page. Every screen anchors to a persistent **live signal strip** across the top
 (RSRP, updating in real time) so you can always see what a change did to the connection. The tabs
 documented below are Tracking, Bands, Cell lock, AT console, SIM, Speedtest, Battery and LCD Display;
-there is also a Config tab (version / self-update).
+there is also a Config tab (version / self-update, history backup, custom toggles).
 
 ### 📈 Tracking
 
@@ -139,6 +139,37 @@ Enabling it takes the panel over from GL's stock screen — **long-press the pan
 back and forth** at any time (GL's screen is reloaded from scratch, so give it a couple of seconds to
 reappear). The renderer reads its cellular data from the same collector that feeds the Tracking and
 Battery charts rather than polling the modem itself, so the front panel costs the modem nothing extra.
+
+### 🔀 Custom toggles
+
+On/off switches for things you installed yourself (a VPN or tunnel client, AdGuard Home, a
+cron job, anything with a start and a stop script), shown as a card in the **Config** tab.
+The card only appears once you create `/etc/mudimodem/toggles.json` on the router:
+
+```json
+{"toggles":[
+  {"id":"xray","name":"Xray tunnel",
+   "on":"/usr/sbin/xray-on",
+   "off":"/usr/sbin/xray-off",
+   "status":"ip link show tun0",
+   "timeout":30}
+]}
+```
+
+- `id`: 1-32 letters, digits, `-` or `_`. `name` is the label (defaults to the id).
+- `on` / `off`: shell commands, run as root. `timeout`: seconds, 1-600, default 60.
+- `status` (optional): exit code 0 means on, anything else off. It has a 3 s limit, keep it cheap.
+  Without it the state shows as Unknown.
+- At most 8 entries. A broken file (bad JSON, bad or duplicate id, missing command) shows an error
+  instead of the switches.
+
+The commands live **only** in that file. The page sends just the id and on/off; it can't enter,
+change or read a command. Each switch runs in the background with its timeout enforced, and a
+failed run shows its exit code and the last lines of output. From a shell the same helper works
+directly: `mudimodem-toggle xray on`.
+
+The installer never creates or overwrites `toggles.json`, and `/etc/mudimodem/` is kept across
+MudiModem updates and keep-settings firmware upgrades.
 
 ---
 

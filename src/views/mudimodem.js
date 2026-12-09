@@ -143,6 +143,14 @@ module.exports = {
       histPersist: null,
       histPersistBusy: false,
       histPersistErr: "",
+      // Custom toggles (get_toggles / set_toggle): commands live only in
+      // /etc/mudimodem/toggles.json on the box; the page sends id + on/off.
+      toggles: null,          // get_toggles result { configured, error?, toggles: [] }
+      toggleErr: "",          // last set_toggle / transport error
+      togglePending: {},      // id -> true while a switch we started is unresolved
+      togglePollTimer: null,
+      togglePolls: 0,         // bounds the poll loop
+      TOGGLE_POLL_MAX: 330,   // ~11 min at 2 s: covers the helper's 600 s cap
       // Approximate downlink centre freq (MHz) per band, for spectrum ordering
       // and labels. Source: 3GPP TS 38.101-1 (NR) / 36.101 (LTE), rounded to the
       // marketing figure. Labels only — the modem is never sent a frequency.
@@ -367,6 +375,7 @@ module.exports = {
         if (!this.deviceInfo) this.fetchDeviceInfo();   // retries on every open until it succeeds
         this.checkAppVersion();   // re-check every open, per spec
         this.fetchHistoryPersist();
+        this.fetchToggles();
       }
       if (t === "lcd") this.fetchLcd();
     },
@@ -394,6 +403,7 @@ module.exports = {
     if (this.updateConfirmTimer) clearTimeout(this.updateConfirmTimer);
     if (this.updatePollTimer) clearTimeout(this.updatePollTimer);
     if (this.verRefreshTimer) clearTimeout(this.verRefreshTimer);
+    if (this.togglePollTimer) clearTimeout(this.togglePollTimer);
     this.pollStopped = true;
   },
 
@@ -872,6 +882,127 @@ module.exports = {
           self.histPersistErr = (e && (e.message || e.type)) || "request failed";
         });
     },
+    // ---- Custom toggles ----
+    // Background reads go through rpcSilent (no GL banner on a failed poll);
+    // set_toggle is a user click, so it uses $rpcRequest like self_update.
+    fetchToggles() {
+      var self = this;
+      return this.rpcSilent("get_toggles", {}, 20000).then(function (r) {
+        if (r) self.toggles = r;
+        return r;
+      });
+    },
+    // A switch we started is resolved once the helper is no longer busy AND
+    // has written a result (set_toggle deletes the old one before launching).
+    toggleResolved(id) {
+      var list = (this.toggles && this.toggles.toggles) || [];
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].id === id) return !list[i].busy && !!list[i].last;
+      }
+      return true;   // entry vanished (file edited): nothing left to wait for
+    },
+    anyTogglePending() {
+      for (var k in this.togglePending) {
+        if (Object.prototype.hasOwnProperty.call(this.togglePending, k) && this.togglePending[k]) return true;
+      }
+      return false;
+    },
+    pollToggles() {
+      var self = this;
+      if (this.togglePollTimer) clearTimeout(this.togglePollTimer);
+      this.togglePollTimer = setTimeout(function () {
+        if (self.pollStopped) return;
+        self.togglePolls++;
+        self.fetchToggles().then(function () {
+          if (self.pollStopped) return;
+          var pending = {};
+          for (var id in self.togglePending) {
+            if (Object.prototype.hasOwnProperty.call(self.togglePending, id) &&
+                self.togglePending[id] && !self.toggleResolved(id)) pending[id] = true;
+          }
+          self.togglePending = pending;
+          if (!self.anyTogglePending()) return;
+          if (self.togglePolls >= self.TOGGLE_POLL_MAX) {
+            self.togglePending = {};
+            self.toggleErr = "No result from the toggle helper - reload the page to see the current state.";
+            return;
+          }
+          self.pollToggles();
+        });
+      }, 2000);
+    },
+    setToggle(id, state) {
+      var self = this;
+      if (this.togglePending[id] || typeof window === "undefined" || !window.$rpcRequest) return Promise.resolve();
+      this.toggleErr = "";
+      var p = {}; for (var k in this.togglePending) p[k] = this.togglePending[k];
+      p[id] = true;
+      this.togglePending = p;
+      return window.$rpcRequest("call", ["sid", "mudimodem", "set_toggle", { id: id, state: state }], { timeout: 10000 })
+        .then(function (r) {
+          if (!r || !r.ok) {
+            var q = {}; for (var k2 in self.togglePending) if (k2 !== id) q[k2] = self.togglePending[k2];
+            self.togglePending = q;
+            self.toggleErr = (r && r.error) || "could not start the toggle";
+            return;
+          }
+          self.togglePolls = 0;
+          self.pollToggles();
+        })
+        .catch(function (e) {
+          var q = {}; for (var k3 in self.togglePending) if (k3 !== id) q[k3] = self.togglePending[k3];
+          self.togglePending = q;
+          self.toggleErr = (e && (e.message || e.type)) || "request failed";
+        });
+    },
+    // Card for the Config tab. Hidden while loading and when no toggles.json
+    // exists (the feature is opt-in); a broken file shows its error instead.
+    renderToggles(h) {
+      var self = this;
+      var tg = this.toggles;
+      if (!tg || (!tg.configured && !tg.error)) return null;
+      var kids = [h("div", { staticClass: "mm-card-h" }, "Custom toggles")];
+      if (tg.error) {
+        kids.push(h("div", { staticClass: "mm-note mm-warn" }, tg.error));
+        kids.push(h("div", { staticClass: "mm-note" },
+          "Fix the file on the router; the switches stay hidden until it is valid."));
+        return h("div", { staticClass: "mm-card" }, kids);
+      }
+      var list = tg.toggles || [];
+      if (!list.length) {
+        kids.push(h("div", { staticClass: "mm-note" }, "toggles.json has no entries."));
+      }
+      list.forEach(function (t) {
+        var pending = !!self.togglePending[t.id] || !!t.busy;
+        var label = pending ? "Switching..." :
+          (t.state === "on" ? "On" : t.state === "off" ? "Off" : "Unknown");
+        var badge = "mm-badge" + (pending ? " b-warn" : t.state === "on" ? " b-sel" : " b-off");
+        var target = t.state === "on" ? "off" : "on";
+        var btnText = t.state === "on" ? "Turn off" : "Turn on";
+        kids.push(h("div", { key: "tg-" + t.id, staticClass: "mm-kv" }, [
+          h("span", { staticClass: "mm-k" }, t.name || t.id),
+          h("span", { staticClass: "mm-v" }, [
+            h("span", { staticClass: badge }, label), " ",
+            h("button", {
+              staticClass: "mm-btn" + (target === "on" ? " primary" : ""),
+              attrs: { disabled: pending },
+              on: { click: function () { self.setToggle(t.id, target); } }
+            }, btnText)
+          ])
+        ]));
+        var last = t.last;
+        if (!pending && last && last.ok === false) {
+          kids.push(h("div", { staticClass: "mm-note mm-warn" },
+            "Last " + (last.action || "run") + " failed" +
+            (last.timed_out ? " (timed out)" : (last.rc != null ? " (exit " + last.rc + ")" : "")) +
+            (last.output ? ": " + last.output : "")));
+        }
+      });
+      if (this.toggleErr) kids.push(h("div", { staticClass: "mm-note mm-warn" }, this.toggleErr));
+      kids.push(h("div", { staticClass: "mm-note" },
+        "Defined in /etc/mudimodem/toggles.json on the router. Commands cannot be changed here."));
+      return h("div", { staticClass: "mm-card" }, kids);
+    },
     fmtHistSize(bytes) {
       var n = Number(bytes) || 0;
       if (n < 1024) return n + " B";
@@ -1044,7 +1175,8 @@ module.exports = {
       }
       var hist = h("div", { staticClass: "mm-card" }, histKids);
 
-      return h("div", {}, [device, app, hist]);
+      var toggles = this.renderToggles(h);
+      return h("div", {}, toggles ? [device, app, hist, toggles] : [device, app, hist]);
     },
     renderLcd(h) {
       var self = this;

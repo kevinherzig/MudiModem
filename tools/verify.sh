@@ -46,6 +46,7 @@ echo "0. local boot-order, rollback, and install-order tests"
 sh test/lcddeps.test.sh
 sh test/pydeps-boot.test.sh
 sh test/rollback.test.sh
+sh test/toggle.test.sh
 sh test/test_install_wiring.sh
 sh test/install-order.test.sh
 echo "   local tests ok"
@@ -533,5 +534,19 @@ if ssh -o BatchMode=yes "root@$HOST" 'test -f /usr/bin/mudi.py'; then
     || fail "a service is crash-looping on ModuleNotFoundError (see logread)"
   echo "   deps import OK, no crash loop"
 fi
+
+# 16. Custom toggles. Isolation tests only: they use their own temp file and a
+# fake helper, so they never run anything from the real toggles.json.
+echo "16. custom toggles (helper + backend)"
+ssh -o BatchMode=yes "root@$HOST" 'test -x /usr/sbin/mudimodem-toggle && grep -qxF /usr/sbin/mudimodem-toggle /lib/upgrade/keep.d/mudimodem' \
+  || fail "mudimodem-toggle missing, not executable, or not in keep.d"
+ssh -o BatchMode=yes "root@$HOST" 'grep -q "function M.get_toggles" /usr/lib/oui-httpd/rpc/mudimodem && grep -q "function M.set_toggle" /usr/lib/oui-httpd/rpc/mudimodem' \
+  || fail "backend missing get_toggles/set_toggle"
+ssh -o BatchMode=yes "root@$HOST" 'cat > /tmp/mm-toggle.test.sh' < test/toggle.test.sh
+ssh -o BatchMode=yes "root@$HOST" 'sh /tmp/mm-toggle.test.sh /usr/sbin/mudimodem-toggle; rc=$?; rm -f /tmp/mm-toggle.test.sh; exit $rc' \
+  || fail "mudimodem-toggle isolation test failed"
+ssh -o BatchMode=yes "root@$HOST" 'cat > /tmp/mm-toggles.test.lua' < test/backend-toggles.test.lua
+ssh -o BatchMode=yes "root@$HOST" 'lua /tmp/mm-toggles.test.lua; rc=$?; rm -f /tmp/mm-toggles.test.lua; exit $rc' \
+  || fail "get_toggles/set_toggle isolation test failed"
 
 echo "ALL CHECKS PASSED"

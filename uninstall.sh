@@ -36,6 +36,7 @@ FILES="
 /etc/init.d/mudimodem-speedtestd
 /usr/sbin/mudimodem-revert
 /usr/sbin/mudimodem-selfupdate
+/usr/sbin/mudimodem-toggle
 /usr/sbin/mudimodem-lcddeps
 /usr/sbin/mudimodem-rollback
 /etc/mudimodem/rollback
