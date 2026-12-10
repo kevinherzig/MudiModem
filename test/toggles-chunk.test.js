@@ -212,6 +212,79 @@ test('double click while switching sends one request', async () => {
   } finally { timers.restore(); unstub(); }
 });
 
+test('detail line shows only while on, and its column only when some row has one', () => {
+  const vm = makeVm(loadChunk());
+  vm.toggles = { configured: true, toggles: [
+    { id: 'xray', name: 'Xray', state: 'off', busy: false, detail: null, last: null },
+    { id: 'demo', name: 'Demo', state: 'off', busy: false, detail: null, last: null }] };
+  let card = vm.renderToggles(h);
+  let grid = walk(card).find((n) => (n.data.staticClass || '').split(' ').includes('mm-tg'));
+  assert.ok(!grid.data.staticClass.includes('mm-tg4'), 'no detail => three columns');
+  assert.strictEqual(walk(card).filter((n) => n.data.staticClass === 'mm-tg-d').length, 0);
+
+  vm.toggles = { configured: true, toggles: [
+    { id: 'xray', name: 'Xray', state: 'on', busy: false, detail: '203.0.113.20', last: null },
+    { id: 'demo', name: 'Demo', state: 'off', busy: false, detail: null, last: null }] };
+  card = vm.renderToggles(h);
+  grid = walk(card).find((n) => (n.data.staticClass || '').split(' ').includes('mm-tg'));
+  assert.ok(grid.data.staticClass.includes('mm-tg4'), 'detail => four columns');
+  const cells = walk(card).filter((n) => n.data.staticClass === 'mm-tg-d').map(textOf);
+  assert.deepStrictEqual(cells, ['203.0.113.20', ''], 'one cell per row keeps the grid aligned');
+  // Row order in the grid: name, state, detail, button.
+  assert.deepStrictEqual(grid.children.slice(0, 4).map((n) => n.data.key),
+    ['tg-k-xray', 'tg-b-xray', 'tg-d-xray', 'tg-a-xray']);
+
+  // While switching the old address is hidden.
+  vm.togglePending = { xray: true };
+  card = vm.renderToggles(h);
+  assert.ok(!textOf(card).includes('203.0.113.20'));
+});
+
+test('card refresh rides on the strip timer: config tab only, every 3rd tick, never while pending', () => {
+  const vm = makeVm(loadChunk());
+  let n = 0;
+  vm.fetchToggles = () => { n++; return Promise.resolve(); };
+  vm.toggles = XRAY_OFF;
+  vm.tab = 'status';
+  for (let i = 0; i < 6; i++) vm.toggleTick();
+  assert.strictEqual(n, 0, 'other tab => no refresh');
+  vm.tab = 'config';
+  vm.toggleTick(); vm.toggleTick();
+  assert.strictEqual(n, 0);
+  vm.toggleTick();
+  assert.strictEqual(n, 1, 'third tick refreshes');
+  vm.togglePending = { xray: true };
+  for (let i = 0; i < 6; i++) vm.toggleTick();
+  assert.strictEqual(n, 1, 'pending switch => pollToggles owns the refresh');
+  vm.togglePending = {};
+  vm.toggleFetching = true;
+  for (let i = 0; i < 6; i++) vm.toggleTick();
+  assert.strictEqual(n, 1, 'fetch in flight => skip');
+  vm.toggleFetching = false;
+  vm.toggles = { configured: false, toggles: [] };
+  for (let i = 0; i < 6; i++) vm.toggleTick();
+  assert.strictEqual(n, 1, 'no toggles.json => no refresh');
+});
+
+test('strip poll interval also ticks the toggle card (no timer of its own)', () => {
+  const comp = loadChunk();
+  const vm = makeVm(comp);
+  const realSI = global.setInterval;
+  const fns = [];
+  global.setInterval = (fn) => { fns.push(fn); return 1; };
+  global.window = {};
+  let strip = 0, ticks = 0;
+  vm.fetchStripHistory = () => { strip++; };
+  vm.toggleTick = () => { ticks++; };
+  try {
+    vm.startStripPoll();
+    assert.strictEqual(fns.length, 1, 'one interval');
+    fns[0]();
+    assert.strictEqual(ticks, 1);
+    assert.strictEqual(strip, 2, 'initial fetch + interval');
+  } finally { global.setInterval = realSI; unstub(); }
+});
+
 test('poll gives up after TOGGLE_POLL_MAX and teardown stops polling', async () => {
   const comp = loadChunk();
   const vm = makeVm(comp);

@@ -1827,6 +1827,10 @@ end
 
 local TOGGLES_MAX = 8
 local TOGGLE_ID_PAT = "^[%w_%-]+$"
+-- Optional "detail" line (e.g. a public IP): the helper writes it to
+-- <state>/<id>.detail; get_toggles only reads that file and starts a detached
+-- refresh once it is older than this, so /rpc never waits on the command.
+local TOGGLE_DETAIL_MAX_AGE = 60
 
 local function toggles_file()
   return os.getenv("MUDIMODEM_TOGGLES_FILE") or "/etc/mudimodem/toggles.json"
@@ -1876,12 +1880,17 @@ local function read_toggles()
     if t.status ~= nil and t.status ~= cjson.null and not nonempty_str(t.status, 1024) then
       return nil, where .. " (" .. t.id .. "): \"status\" must be a command"
     end
-    if (t.on .. t.off .. (type(t.status) == "string" and t.status or "")):find("[\r\n]") then
+    if t.detail ~= nil and t.detail ~= cjson.null and not nonempty_str(t.detail, 1024) then
+      return nil, where .. " (" .. t.id .. "): \"detail\" must be a command"
+    end
+    if (t.on .. t.off .. (type(t.status) == "string" and t.status or "")
+        .. (type(t.detail) == "string" and t.detail or "")):find("[\r\n]") then
       return nil, where .. " (" .. t.id .. "): commands must be one line"
     end
     local name = (type(t.name) == "string" and t.name:match("%S")) and t.name:sub(1, 64) or t.id
     out[#out + 1] = { id = t.id, name = name,
-                      has_status = type(t.status) == "string" }
+                      has_status = type(t.status) == "string",
+                      has_detail = type(t.detail) == "string" }
   end
   return out, nil
 end
@@ -1916,6 +1925,23 @@ local function toggle_status(id)
   return "unknown"
 end
 
+-- "<epoch> <text>" written by the helper. Returns (epoch, text) or nil.
+local function toggle_detail(id)
+  local f = io.open(toggle_state_dir() .. "/" .. id .. ".detail", "r")
+  if not f then return nil end
+  local line = f:read("*l") or ""; f:close()
+  local ts, txt = line:match("^(%d+) ?(.*)$")
+  if not ts then return nil end
+  txt = txt:gsub("[^ -~]", ""):sub(1, 64)
+  return tonumber(ts), txt
+end
+
+-- Detached and cheap: the helper takes its own detail lock and skips while the
+-- toggle is switching, so a refresh started from every poll cannot pile up.
+local function toggle_detail_refresh(id)
+  os.execute(toggle_bin() .. " " .. id .. " detail >/dev/null 2>&1 </dev/null &")
+end
+
 function M.get_toggles(args)
   local list, err = read_toggles()
   if err then
@@ -1930,7 +1956,19 @@ function M.get_toggles(args)
     local state = "unknown"
     if busy then state = "switching"
     elseif t.has_status then state = toggle_status(t.id) end
+    -- Detail only while on: an off tunnel has no address worth showing, and a
+    -- command that talks to the network should not run while nothing needs it.
+    local detail = cjson.null
+    if t.has_detail and state == "on" then
+      local ts, txt = toggle_detail(t.id)
+      local age = ts and (os.time() - ts) or nil
+      if not age or age >= TOGGLE_DETAIL_MAX_AGE or age < -TOGGLE_DETAIL_MAX_AGE then
+        toggle_detail_refresh(t.id)
+      end
+      if txt and txt ~= "" then detail = txt end
+    end
     out[#out + 1] = { id = t.id, name = t.name, state = state, busy = busy,
+                      detail = detail,
                       last = toggle_last(t.id) or cjson.null }
   end
   return { configured = true, toggles = (#out > 0) and out or cjson.empty_array }
