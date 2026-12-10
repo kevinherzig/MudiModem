@@ -972,6 +972,7 @@ module.exports = {
       if (!list.length) {
         kids.push(h("div", { staticClass: "mm-note" }, "toggles.json has no entries."));
       }
+      var rows = [];
       list.forEach(function (t) {
         var pending = !!self.togglePending[t.id] || !!t.busy;
         var label = pending ? "Switching..." :
@@ -979,25 +980,24 @@ module.exports = {
         var badge = "mm-badge" + (pending ? " b-warn" : t.state === "on" ? " b-sel" : " b-off");
         var target = t.state === "on" ? "off" : "on";
         var btnText = t.state === "on" ? "Turn off" : "Turn on";
-        kids.push(h("div", { key: "tg-" + t.id, staticClass: "mm-kv" }, [
-          h("span", { staticClass: "mm-k" }, t.name || t.id),
-          h("span", { staticClass: "mm-v" }, [
-            h("span", { staticClass: badge }, label), " ",
-            h("button", {
-              staticClass: "mm-btn primary",
-              attrs: { disabled: pending },
-              on: { click: function () { self.setToggle(t.id, target); } }
-            }, btnText)
-          ])
+        rows.push(h("span", { key: "tg-k-" + t.id, staticClass: "mm-k" }, t.name || t.id));
+        rows.push(h("span", { key: "tg-b-" + t.id }, [h("span", { staticClass: badge }, label)]));
+        rows.push(h("span", { key: "tg-a-" + t.id }, [
+          h("button", {
+            staticClass: "mm-btn primary",
+            attrs: { disabled: pending },
+            on: { click: function () { self.setToggle(t.id, target); } }
+          }, btnText)
         ]));
         var last = t.last;
         if (!pending && last && last.ok === false) {
-          kids.push(h("div", { staticClass: "mm-note mm-warn" },
+          rows.push(h("div", { key: "tg-e-" + t.id, staticClass: "mm-note mm-warn mm-tg-full" },
             "Last " + (last.action || "run") + " failed" +
             (last.timed_out ? " (timed out)" : (last.rc != null ? " (exit " + last.rc + ")" : "")) +
             (last.output ? ": " + last.output : "")));
         }
       });
+      if (rows.length) kids.push(h("div", { staticClass: "mm-tg" }, rows));
       if (this.toggleErr) kids.push(h("div", { staticClass: "mm-note mm-warn" }, this.toggleErr));
       kids.push(h("div", { staticClass: "mm-note" },
         "Defined in /etc/mudimodem/toggles.json on the router. Commands cannot be changed here."));
@@ -2185,6 +2185,8 @@ module.exports = {
         '.mm-legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px;vertical-align:-1px}' +
         // apply + revert
         '.mm-foot{display:flex;justify-content:space-between;align-items:center;gap:10px;border-top:1px solid var(--divider);padding-top:11px;margin-top:11px}' +
+        '.mm-tg{display:grid;grid-template-columns:max-content max-content max-content;column-gap:12px;row-gap:8px;align-items:center;padding:4px 0;font-size:14px}' +
+        '.mm-tg-full{grid-column:1/-1}' +
         '.mm-btn{font:inherit;font-size:11.5px;font-weight:600;border-radius:3px;padding:6px 13px;cursor:pointer;border:1px solid transparent}' +
         '.mm-btn.primary{background:var(--primary);color:#fff;border-color:var(--primary)}' +
         '.mm-btn.primary:disabled{background:var(--primary-disabled);border-color:transparent;cursor:default}' +
