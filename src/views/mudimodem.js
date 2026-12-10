@@ -151,6 +151,9 @@ module.exports = {
       togglePollTimer: null,
       togglePolls: 0,         // bounds the poll loop
       TOGGLE_POLL_MAX: 330,   // ~11 min at 2 s: covers the helper's 600 s cap
+      toggleFetching: false,  // a get_toggles is in flight (refresh tick skips)
+      toggleTicks: 0,         // strip-poll ticks since the last card refresh
+      TOGGLE_TICK_EVERY: 3,   // refresh the card every 3rd strip tick (~30 s)
       // Approximate downlink centre freq (MHz) per band, for spectrum ordering
       // and labels. Source: 3GPP TS 38.101-1 (NR) / 36.101 (LTE), rounded to the
       // marketing figure. Labels only — the modem is never sent a frequency.
@@ -887,10 +890,24 @@ module.exports = {
     // set_toggle is a user click, so it uses $rpcRequest like self_update.
     fetchToggles() {
       var self = this;
+      this.toggleFetching = true;
       return this.rpcSilent("get_toggles", {}, 20000).then(function (r) {
+        self.toggleFetching = false;
         if (r) self.toggles = r;
         return r;
       });
+    },
+    // Rides on the strip poll's timer (no timer of its own): while the Config
+    // tab shows the card, refresh it every TOGGLE_TICK_EVERY ticks so a state
+    // or detail line changed outside the page shows up. Skipped while a switch
+    // is pending (pollToggles already runs) or a fetch is still in flight.
+    toggleTick() {
+      if (this.tab !== "config" || !this.toggles || !this.toggles.configured) return;
+      if (this.toggleFetching || this.anyTogglePending()) return;
+      this.toggleTicks++;
+      if (this.toggleTicks < this.TOGGLE_TICK_EVERY) return;
+      this.toggleTicks = 0;
+      this.fetchToggles();
     },
     // A switch we started is resolved once the helper is no longer busy AND
     // has written a result (set_toggle deletes the old one before launching).
@@ -973,6 +990,13 @@ module.exports = {
         kids.push(h("div", { staticClass: "mm-note" }, "toggles.json has no entries."));
       }
       var rows = [];
+      // The detail column exists only while some row has a line to show, so a
+      // file without "detail" keeps the plain name | state | button layout.
+      var detailOf = function (t) {
+        var pending = !!self.togglePending[t.id] || !!t.busy;
+        return (!pending && t.state === "on" && typeof t.detail === "string" && t.detail) ? t.detail : "";
+      };
+      var anyDetail = list.some(function (t) { return detailOf(t) !== ""; });
       list.forEach(function (t) {
         var pending = !!self.togglePending[t.id] || !!t.busy;
         var label = pending ? "Switching..." :
@@ -982,6 +1006,7 @@ module.exports = {
         var btnText = t.state === "on" ? "Turn off" : "Turn on";
         rows.push(h("span", { key: "tg-k-" + t.id, staticClass: "mm-k" }, t.name || t.id));
         rows.push(h("span", { key: "tg-b-" + t.id }, [h("span", { staticClass: badge }, label)]));
+        if (anyDetail) rows.push(h("span", { key: "tg-d-" + t.id, staticClass: "mm-tg-d" }, detailOf(t)));
         rows.push(h("span", { key: "tg-a-" + t.id }, [
           h("button", {
             staticClass: "mm-btn primary",
@@ -997,7 +1022,7 @@ module.exports = {
             (last.output ? ": " + last.output : "")));
         }
       });
-      if (rows.length) kids.push(h("div", { staticClass: "mm-tg" }, rows));
+      if (rows.length) kids.push(h("div", { staticClass: "mm-tg" + (anyDetail ? " mm-tg4" : "") }, rows));
       if (this.toggleErr) kids.push(h("div", { staticClass: "mm-note mm-warn" }, this.toggleErr));
       kids.push(h("div", { staticClass: "mm-note" },
         "Defined in /etc/mudimodem/toggles.json on the router. Commands cannot be changed here."));
@@ -2014,7 +2039,7 @@ module.exports = {
       var self = this;
       if (this.histTimer || typeof window === "undefined") return;
       this.fetchStripHistory();
-      this.histTimer = setInterval(function () { self.fetchStripHistory(); }, this.STRIP_POLL_MS);
+      this.histTimer = setInterval(function () { self.fetchStripHistory(); self.toggleTick(); }, this.STRIP_POLL_MS);
     },
     stopStripPoll() {
       if (this.histTimer) { clearInterval(this.histTimer); this.histTimer = null; }
@@ -2185,8 +2210,10 @@ module.exports = {
         '.mm-legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px;vertical-align:-1px}' +
         // apply + revert
         '.mm-foot{display:flex;justify-content:space-between;align-items:center;gap:10px;border-top:1px solid var(--divider);padding-top:11px;margin-top:11px}' +
-        '.mm-tg{display:grid;grid-template-columns:max-content max-content max-content;column-gap:12px;row-gap:8px;align-items:center;padding:4px 0;font-size:14px}' +
+        '.mm-tg{display:grid;grid-template-columns:repeat(3,max-content);column-gap:12px;row-gap:8px;align-items:center;padding:4px 0;font-size:14px}' +
+        '.mm-tg.mm-tg4{grid-template-columns:repeat(4,max-content)}' +
         '.mm-tg-full{grid-column:1/-1}' +
+        '.mm-tg-d{color:var(--text-hint);font-size:12.5px;font-variant-numeric:tabular-nums}' +
         '.mm-btn{font:inherit;font-size:11.5px;font-weight:600;border-radius:3px;padding:6px 13px;cursor:pointer;border:1px solid transparent}' +
         '.mm-btn.primary{background:var(--primary);color:#fff;border-color:var(--primary)}' +
         '.mm-btn.primary:disabled{background:var(--primary-disabled);border-color:transparent;cursor:default}' +

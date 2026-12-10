@@ -152,6 +152,7 @@ The card only appears once you create `/etc/mudimodem/toggles.json` on the route
    "on":"/usr/sbin/xray-on",
    "off":"/usr/sbin/xray-off",
    "status":"ip link show tun0",
+   "detail":"curl -s -m 4 --interface tun0 https://ifconfig.me",
    "timeout":30}
 ]}
 ```
@@ -160,6 +161,10 @@ The card only appears once you create `/etc/mudimodem/toggles.json` on the route
 - `on` / `off`: shell commands, run as root. `timeout`: seconds, 1-600, default 60.
 - `status` (optional): exit code 0 means on, anything else off. It has a 3 s limit, keep it cheap.
   Without it the state shows as Unknown.
+- `detail` (optional): one line of text shown next to the state while the switch is on, for
+  example the tunnel's public IP. The first output line is kept (printable ASCII, max 64
+  chars), with a 5 s limit. It runs after a successful `on` and then in the background at most
+  once a minute while the Config tab is open, so the page never waits for it. Needs `status`.
 - At most 8 entries. A broken file (bad JSON, bad or duplicate id, missing command) shows an error
   instead of the switches.
 

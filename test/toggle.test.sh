@@ -37,10 +37,16 @@ cat > "$T/toggles.json" <<EOF
  {"id":"bad","name":"Fails","on":"echo boom >&2; exit 3","off":"true"},
  {"id":"slow","name":"Slow","on":"sleep 5","off":"true","timeout":1},
  {"id":"nostatus","name":"No status","on":"true","off":"true"},
+ {"id":"ip","name":"With detail","on":"touch $T/ip","off":"rm -f $T/ip","status":"test -f $T/ip",
+  "detail":"echo '203.0.113.7 \"q\\\\'; echo second"},
+ {"id":"slowdetail","on":"true","off":"true","detail":"sleep 5; echo late"},
+ {"id":"longdetail","on":"true","off":"true","detail":"printf '%070d' 0"},
+ {"id":"failon","on":"exit 1","off":"true","detail":"echo never"},
  {"id":"dup","on":"true","off":"true"},
  {"id":"dup","on":"true","off":"true"}
 ]}
 EOF
+export MUDIMODEM_TOGGLE_DETAIL_TIMEOUT=1
 
 # --- id and action validation (before anything reaches jsonfilter or sh) ---
 run "flag'x" on 2>/dev/null; [ $? -eq 2 ] || fail "quote in id must be rejected"
@@ -87,6 +93,37 @@ run flag on
 touch -t 202001010000 "$T/state/flag.lock.d"
 run flag on || fail "stale lock should be reaped"
 [ -f "$T/flag" ] || fail "did not run after reaping stale lock"
+
+# --- detail: written by a successful on, removed by off, sanitised, capped ---
+D="$T/state/ip.detail"
+run ip on || fail "ip on should succeed"
+[ -f "$D" ] || fail "on must write the detail file"
+grep -Eq '^[0-9]+ 203\.0\.113\.7 q$' "$D" || fail "detail not first line / not sanitised ($(cat "$D"))"
+[ -f "$D.out" ] || [ -f "$D.tmp" ] && fail "detail temp files left behind"
+rm -f "$D"; run ip detail; [ $? -eq 0 ] || fail "detail action must exit 0"
+grep -Eq '^[0-9]+ 203\.0\.113\.7 q$' "$D" || fail "detail action did not refresh the file"
+run ip off || fail "ip off should succeed"
+[ -f "$D" ] && fail "off must remove the detail file"
+# a switch in progress owns the detail file: the refresh is a no-op
+mkdir -p "$T/state/ip.lock.d"; run ip detail; rmdir "$T/state/ip.lock.d"
+[ -f "$D" ] && fail "detail must not run while the toggle is switching"
+# a running refresh makes a second one a no-op; an old detail lock is reaped
+mkdir -p "$T/state/ip.detail.lock.d"; run ip detail
+[ -f "$D" ] && fail "detail must not run while another refresh holds its lock"
+touch -t 202001010000 "$T/state/ip.detail.lock.d"; run ip detail
+[ -f "$D" ] || fail "stale detail lock should be reaped"
+[ -d "$T/state/ip.detail.lock.d" ] && fail "detail lock left behind"
+# hard timeout: records the attempt with an empty text
+start=$(date +%s)
+run slowdetail detail
+[ $(( $(date +%s) - start )) -lt 4 ] || fail "detail timeout not enforced"
+grep -Eq '^[0-9]+ ?$' "$T/state/slowdetail.detail" || fail "timed-out detail should be empty ($(cat "$T/state/slowdetail.detail"))"
+run longdetail detail
+[ "$(cut -d' ' -f2- "$T/state/longdetail.detail" | tr -d '\n' | wc -c)" -eq 64 ] || fail "detail not capped at 64 chars"
+# a failed on writes no detail; an entry without "detail" never gets a file
+run failon on; [ -f "$T/state/failon.detail" ] && fail "failed on must not write a detail"
+run flag detail; [ $? -eq 0 ] || fail "detail without a detail field must exit 0"
+[ -f "$T/state/flag.detail" ] && fail "entry without detail must not get a detail file"
 
 # --- missing and broken file ---
 mv "$T/toggles.json" "$T/keep.json"

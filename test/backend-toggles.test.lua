@@ -84,6 +84,8 @@ local bad = {
   ["empty on"]          = '{"toggles":[{"id":"a","on":" ","off":"y"}]}',
   ["status not string"] = '{"toggles":[{"id":"a","on":"x","off":"y","status":5}]}',
   ["multiline"]         = '{"toggles":[{"id":"a","on":"x\\nrm -rf /","off":"y"}]}',
+  ["detail not string"] = '{"toggles":[{"id":"a","on":"x","off":"y","detail":5}]}',
+  ["multiline detail"]  = '{"toggles":[{"id":"a","on":"x","off":"y","detail":"x\\nrm -rf /"}]}',
   ["too many"]          = '{"toggles":[' .. string.rep('{"id":"a","on":"x","off":"y"},', 8)
                             .. '{"id":"z","on":"x","off":"y"}]}',
 }
@@ -146,6 +148,66 @@ assert(st.ok == true and st.started == true, "valid set_toggle starts")
 assert(read(T .. "/state/xray.json") == nil, "stale result removed before launch")
 sleep_for_spawn()
 assert((read(ARGS) or ""):find("xray off", 1, true), "helper got 'xray off', got: " .. tostring(read(ARGS)))
+
+-- 7. Optional detail: read from <state>/<id>.detail, only while on, a stale or
+--    missing file starts a detached "<id> detail" refresh; the command is never
+--    returned and get_toggles never waits for it.
+write([[{"toggles":[
+  {"id":"xray","on":"/usr/sbin/xray-on","off":"/usr/sbin/xray-off",
+   "status":"ip link show tun0","detail":"curl -s https://ifconfig.me"},
+  {"id":"plain","on":"true","off":"true"}
+]}]])
+local DET = T .. "/state/xray.detail"
+local function put_detail(age, text)
+  local fd = assert(io.open(DET, "w")); fd:write((os.time() - age) .. " " .. text .. "\n"); fd:close()
+end
+local function spawned_detail()
+  for _ = 1, 20 do
+    if (read(ARGS) or ""):find("xray detail", 1, true) then return true end
+    os.execute("sleep 0.1")
+  end
+  return false
+end
+os.remove(ARGS)
+put_detail(5, "198.51.100.4")
+r = M.get_toggles({})
+assert(r.toggles[1].detail == "198.51.100.4", "fresh detail returned: " .. tostring(r.toggles[1].detail))
+assert(r.toggles[2].detail == cjson.null, "entry without detail => null")
+assert(not cjson.encode(r):find("ifconfig", 1, true), "detail command must not be returned")
+os.execute("sleep 1")
+assert(not (read(ARGS) or ""):find("detail", 1, true), "fresh detail must not start a refresh")
+
+put_detail(120, "198.51.100.4")
+r = M.get_toggles({})
+assert(r.toggles[1].detail == "198.51.100.4", "stale detail still shown while refreshing")
+assert(spawned_detail(), "stale detail must start a refresh, got: " .. tostring(read(ARGS)))
+
+os.remove(ARGS); os.remove(DET)
+r = M.get_toggles({})
+assert(r.toggles[1].detail == cjson.null, "no file yet => null")
+assert(spawned_detail(), "missing detail must start a refresh")
+
+os.remove(ARGS)
+put_detail(0, "")
+r = M.get_toggles({})
+assert(r.toggles[1].detail == cjson.null, "empty text => null")
+
+put_detail(0, "a\7b")
+r = M.get_toggles({})
+assert(r.toggles[1].detail == "ab", "control chars stripped: " .. tostring(r.toggles[1].detail))
+
+os.remove(ARGS)
+f = assert(io.open(T .. "/xray.st", "w")); f:write("off\n"); f:close()
+put_detail(120, "198.51.100.4")
+r = M.get_toggles({})
+assert(r.toggles[1].state == "off" and r.toggles[1].detail == cjson.null, "off => no detail")
+os.execute("sleep 1")
+assert(not (read(ARGS) or ""):find("detail", 1, true), "off must not start a refresh")
+
+os.execute("mkdir -p " .. T .. "/state/xray.lock.d")
+r = M.get_toggles({})
+assert(r.toggles[1].state == "switching" and r.toggles[1].detail == cjson.null, "switching => no detail")
+os.execute("rmdir " .. T .. "/state/xray.lock.d")
 
 os.execute("rm -rf " .. T)
 print("backend-toggles OK")
