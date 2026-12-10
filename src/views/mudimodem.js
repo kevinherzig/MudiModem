@@ -984,7 +984,7 @@ module.exports = {
           h("span", { staticClass: "mm-v" }, [
             h("span", { staticClass: badge }, label), " ",
             h("button", {
-              staticClass: "mm-btn" + (target === "on" ? " primary" : ""),
+              staticClass: "mm-btn primary",
               attrs: { disabled: pending },
               on: { click: function () { self.setToggle(t.id, target); } }
             }, btnText)
