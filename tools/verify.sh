@@ -42,11 +42,12 @@ print(sid)
 PY'
 }
 
-echo "0. local boot-order and rollback tests"
+echo "0. local boot-order, rollback, and install-order tests"
 sh test/lcddeps.test.sh
 sh test/pydeps-boot.test.sh
 sh test/rollback.test.sh
 sh test/test_install_wiring.sh
+sh test/install-order.test.sh
 echo "   local tests ok"
 
 echo "1. files present"
