@@ -31,7 +31,8 @@ local ALLOWED = { get_bands = true, get_radio = true, set_bands = true, confirm 
                   get_battlimit = true, set_battlimit = true,
                   get_lcd = true, set_lcd = true,
                   get_battery_history = true,
-                  get_history_persist = true, set_history_persist = true }
+                  get_history_persist = true, set_history_persist = true,
+                  get_toggles = true, set_toggle = true }
 for k, v in pairs(M) do
   if type(v) == "function" then
     assert(ALLOWED[k], "unexpected RPC method exposed: " .. k)

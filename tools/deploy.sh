@@ -125,6 +125,13 @@ if [ -f src/sbin/mudimodem-selfupdate ]; then
   echo "self-update script installed (/usr/sbin/mudimodem-selfupdate)"
 fi
 
+# Custom toggles helper. Never touches /etc/mudimodem/toggles.json (user file).
+if [ -f src/sbin/mudimodem-toggle ]; then
+  ssh -o BatchMode=yes "root@$HOST" 'cat > /usr/sbin/mudimodem-toggle && chmod 0755 /usr/sbin/mudimodem-toggle' \
+    < src/sbin/mudimodem-toggle
+  echo "toggle helper installed (/usr/sbin/mudimodem-toggle)"
+fi
+
 # Arg validator for the mudimodem object. ⚠️ REQUIRED for the AT console: without
 # it, oui applies a default allowlist that rejects '+', '=', '"' — so every real
 # AT command -32602's before the backend runs (only bare ATI/AT slip through).
@@ -220,6 +227,7 @@ ssh -o BatchMode=yes "root@$HOST" 'f=/etc/sysupgrade.conf; touch "$f"; for p in 
   /usr/lib/oui-httpd/rpc/mudimodem \
   /usr/sbin/mudimodem-revert \
   /usr/sbin/mudimodem-selfupdate \
+  /usr/sbin/mudimodem-toggle \
   /usr/sbin/mudimodem-lcddeps \
   /usr/sbin/mudimodem-rollback \
   /etc/mudimodem/rollback \

@@ -1812,4 +1812,193 @@ function M.set_history_persist(args)
   return snapshot_history_persist()
 end
 
+-- ---- Custom toggles (Config tab) -----------------------------------------
+-- On/off switches the box owner defines in /etc/mudimodem/toggles.json:
+--   {"toggles":[{"id":"vpn","name":"VPN client","on":"...","off":"...",
+--                "status":"...","timeout":30}]}
+-- The commands live ONLY in that file. The page sends a validated id and
+-- "on"/"off"; commands are never accepted from, or returned to, the browser.
+-- /etc/mudimodem/ is in keep.d; the installer never creates or overwrites the
+-- file. Execution is /usr/sbin/mudimodem-toggle: on/off run detached with a
+-- hard timeout (set_toggle returns at once, the page polls get_toggles, like
+-- self_update); status runs inline with a short hard timeout, at most
+-- TOGGLES_MAX entries, so get_toggles stays bounded. No ubus here.
+-- Env re-read each call so the isolation test can override after dofile.
+
+local TOGGLES_MAX = 8
+local TOGGLE_ID_PAT = "^[%w_%-]+$"
+-- Optional "detail" line (e.g. a public IP): the helper writes it to
+-- <state>/<id>.detail; get_toggles only reads that file and starts a detached
+-- refresh once it is older than this, so /rpc never waits on the command.
+local TOGGLE_DETAIL_MAX_AGE = 60
+
+local function toggles_file()
+  return os.getenv("MUDIMODEM_TOGGLES_FILE") or "/etc/mudimodem/toggles.json"
+end
+local function toggle_bin()
+  return os.getenv("MUDIMODEM_TOGGLE_BIN") or "/usr/sbin/mudimodem-toggle"
+end
+local function toggle_state_dir()
+  return os.getenv("MUDIMODEM_TOGGLE_STATE") or "/tmp/mudimodem/toggles"
+end
+
+local function valid_toggle_id(id)
+  return type(id) == "string" and #id >= 1 and #id <= 32 and id:match(TOGGLE_ID_PAT) ~= nil
+end
+
+local function nonempty_str(v, maxlen)
+  return type(v) == "string" and v:match("%S") ~= nil and #v <= maxlen
+end
+
+-- Read and validate the whole file. Returns (list, nil) | (nil, nil) when the
+-- file is absent | (nil, err) when it is broken. Fails closed: one bad entry or
+-- a duplicate id rejects the file, so the page never offers half a config.
+local function read_toggles()
+  local f = io.open(toggles_file(), "r")
+  if not f then return nil, nil end
+  local body = f:read("*a") or ""
+  f:close()
+  local ok, obj = pcall(cjson.decode, body)   -- cjson.decode can't yield; pcall safe (§8)
+  if not ok or type(obj) ~= "table" then return nil, "not valid JSON" end
+  local list = obj.toggles
+  if type(list) ~= "table" then return nil, "missing \"toggles\" array" end
+  if #list > TOGGLES_MAX then
+    return nil, "too many toggles (max " .. TOGGLES_MAX .. ")"
+  end
+  local seen, out = {}, {}
+  for i, t in ipairs(list) do
+    local where = "entry " .. i
+    if type(t) ~= "table" then return nil, where .. " is not an object" end
+    if not valid_toggle_id(t.id) then
+      return nil, where .. ": id must be 1-32 letters, digits, - or _"
+    end
+    if seen[t.id] then return nil, "duplicate id \"" .. t.id .. "\"" end
+    seen[t.id] = true
+    if not nonempty_str(t.on, 1024) or not nonempty_str(t.off, 1024) then
+      return nil, where .. " (" .. t.id .. "): \"on\" and \"off\" commands are required"
+    end
+    if t.status ~= nil and t.status ~= cjson.null and not nonempty_str(t.status, 1024) then
+      return nil, where .. " (" .. t.id .. "): \"status\" must be a command"
+    end
+    if t.detail ~= nil and t.detail ~= cjson.null and not nonempty_str(t.detail, 1024) then
+      return nil, where .. " (" .. t.id .. "): \"detail\" must be a command"
+    end
+    if (t.on .. t.off .. (type(t.status) == "string" and t.status or "")
+        .. (type(t.detail) == "string" and t.detail or "")):find("[\r\n]") then
+      return nil, where .. " (" .. t.id .. "): commands must be one line"
+    end
+    local name = (type(t.name) == "string" and t.name:match("%S")) and t.name:sub(1, 64) or t.id
+    out[#out + 1] = { id = t.id, name = name,
+                      has_status = type(t.status) == "string",
+                      has_detail = type(t.detail) == "string" }
+  end
+  return out, nil
+end
+
+local function toggle_busy(id)
+  local lock = toggle_state_dir() .. "/" .. id .. ".lock.d"
+  local q = "'" .. lock:gsub("'", "'\\''") .. "'"
+  local r = os.execute("[ -d " .. q .. " ]")
+  return r == 0 or r == true
+end
+
+local function toggle_last(id)
+  local f = io.open(toggle_state_dir() .. "/" .. id .. ".json", "r")
+  if not f then return nil end
+  local s = f:read("*a") or ""; f:close()
+  local ok, obj = pcall(cjson.decode, s)
+  if not ok or type(obj) ~= "table" then return nil end
+  return { ok = obj.ok == true, action = tostring(obj.action or ""),
+           rc = tonumber(obj.rc), timed_out = obj.timed_out == true,
+           finished_at = tonumber(obj.finished_at),
+           output = type(obj.output) == "string" and obj.output:sub(1, 300) or "" }
+end
+
+-- id is validated against TOGGLE_ID_PAT before it gets here, so it needs no
+-- quoting; the binary path comes from a constant / test env.
+local function toggle_status(id)
+  local p = io.popen(toggle_bin() .. " " .. id .. " status 2>/dev/null")
+  if not p then return "unknown" end
+  local s = (p:read("*a") or ""):match("^%s*(%a+)") or ""
+  p:close()
+  if s == "on" or s == "off" then return s end
+  return "unknown"
+end
+
+-- "<epoch> <text>" written by the helper. Returns (epoch, text) or nil.
+local function toggle_detail(id)
+  local f = io.open(toggle_state_dir() .. "/" .. id .. ".detail", "r")
+  if not f then return nil end
+  local line = f:read("*l") or ""; f:close()
+  local ts, txt = line:match("^(%d+) ?(.*)$")
+  if not ts then return nil end
+  txt = txt:gsub("[^ -~]", ""):sub(1, 64)
+  return tonumber(ts), txt
+end
+
+-- Detached and cheap: the helper takes its own detail lock and skips while the
+-- toggle is switching, so a refresh started from every poll cannot pile up.
+local function toggle_detail_refresh(id)
+  os.execute(toggle_bin() .. " " .. id .. " detail >/dev/null 2>&1 </dev/null &")
+end
+
+function M.get_toggles(args)
+  local list, err = read_toggles()
+  if err then
+    return { configured = true, error = "toggles.json: " .. err, toggles = cjson.empty_array }
+  end
+  if not list then
+    return { configured = false, toggles = cjson.empty_array }
+  end
+  local out = {}
+  for _, t in ipairs(list) do
+    local busy = toggle_busy(t.id)
+    local state = "unknown"
+    if busy then state = "switching"
+    elseif t.has_status then state = toggle_status(t.id) end
+    -- Detail only while on: an off tunnel has no address worth showing, and a
+    -- command that talks to the network should not run while nothing needs it.
+    local detail = cjson.null
+    if t.has_detail and state == "on" then
+      local ts, txt = toggle_detail(t.id)
+      local age = ts and (os.time() - ts) or nil
+      if not age or age >= TOGGLE_DETAIL_MAX_AGE or age < -TOGGLE_DETAIL_MAX_AGE then
+        toggle_detail_refresh(t.id)
+      end
+      if txt and txt ~= "" then detail = txt end
+    end
+    -- has_detail (a boolean, never the command) lets the page refresh the card
+    -- periodically only for files that use detail.
+    out[#out + 1] = { id = t.id, name = t.name, state = state, busy = busy,
+                      detail = detail, has_detail = t.has_detail,
+                      last = toggle_last(t.id) or cjson.null }
+  end
+  return { configured = true, toggles = (#out > 0) and out or cjson.empty_array }
+end
+
+function M.set_toggle(args)
+  args = args or {}
+  local id, state = args.id, args.state
+  if not valid_toggle_id(id) then return { ok = false, error = "invalid id" } end
+  if state ~= "on" and state ~= "off" then
+    return { ok = false, error = "state must be \"on\" or \"off\"" }
+  end
+  local list, err = read_toggles()
+  if err then return { ok = false, error = "toggles.json: " .. err } end
+  local found = false
+  for _, t in ipairs(list or {}) do
+    if t.id == id then found = true; break end
+  end
+  if not found then return { ok = false, error = "unknown toggle" } end
+  if toggle_busy(id) then return { ok = false, error = "already switching" } end
+  -- Clear the previous result first: the page polls until the entry is not
+  -- busy AND a result exists, so a stale result must not end that wait before
+  -- the detached helper has even taken its lock.
+  os.remove(toggle_state_dir() .. "/" .. id .. ".json")
+  -- Detached, like self_update: the command may take far longer than /rpc
+  -- should block. The helper owns the lock, the timeout and the result file.
+  os.execute(toggle_bin() .. " " .. id .. " " .. state .. " >/dev/null 2>&1 </dev/null &")
+  return { ok = true, started = true }
+end
+
 return M

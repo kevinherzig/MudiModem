@@ -1,0 +1,142 @@
+#!/bin/sh
+# /usr/sbin/mudimodem-toggle - run one "custom toggle" from /etc/mudimodem/toggles.json.
+#
+#   mudimodem-toggle <id> on|off   run the entry's on/off command (blocking;
+#                                  the rpc backend launches it detached)
+#   mudimodem-toggle <id> status   print on|off|unknown, exit 0|1|2
+#   mudimodem-toggle <id> detail   refresh the entry's optional "detail" line
+#                                  (the rpc backend launches it detached)
+#
+# The commands come ONLY from the file on the device. The rpc backend passes a
+# validated id and on/off/status, never a command. This script validates both
+# again before the id goes into a jsonfilter expression or anything reaches sh.
+#
+# on/off: atomic lockdir per id (a second click is a no-op), hard timeout from
+# the entry ("timeout", 1..600 s, default 60), result JSON + output log in
+# STATE_DIR (tmpfs: a reboot clears a stale lock). The rpc backend polls them.
+# status: hard timeout STATUS_TIMEOUT (default 3 s); exit 0 means on.
+# detail: optional one-line text shown next to the state (e.g. a public IP).
+# Hard timeout DETAIL_TIMEOUT (default 5 s); the first output line, printable
+# ASCII only, max 64 chars, goes to STATE_DIR/<id>.detail as "<epoch> <text>".
+# A successful "on" refreshes it, "off" removes it. The rpc backend only reads
+# that file and starts a detached refresh when it is older than 60 s, so a slow
+# or networked detail command never blocks /rpc.
+#
+# Env (tests): MUDIMODEM_TOGGLES_FILE, MUDIMODEM_TOGGLE_STATE,
+# MUDIMODEM_JSONFILTER, MUDIMODEM_TIMEOUT_BIN, MUDIMODEM_TOGGLE_STATUS_TIMEOUT,
+# MUDIMODEM_TOGGLE_DETAIL_TIMEOUT.
+set -u
+
+FILE="${MUDIMODEM_TOGGLES_FILE:-/etc/mudimodem/toggles.json}"
+STATE_DIR="${MUDIMODEM_TOGGLE_STATE:-/tmp/mudimodem/toggles}"
+JSONFILTER="${MUDIMODEM_JSONFILTER:-jsonfilter}"
+TIMEOUT_BIN="${MUDIMODEM_TIMEOUT_BIN:-timeout}"
+STATUS_TIMEOUT="${MUDIMODEM_TOGGLE_STATUS_TIMEOUT:-3}"
+DETAIL_TIMEOUT="${MUDIMODEM_TOGGLE_DETAIL_TIMEOUT:-5}"
+STALE_MIN=15   # > max timeout (600 s): a lockdir older than this is from a killed run
+DETAIL_STALE_MIN=2   # > DETAIL_TIMEOUT: an older detail lockdir is from a killed run
+
+die() { echo "mudimodem-toggle: $*" >&2; exit 2; }
+
+ID="${1:-}"
+ACTION="${2:-}"
+
+# Same rule as the rpc backend: 1-32 chars of [A-Za-z0-9_-]. Nothing else may
+# reach the jsonfilter expression below.
+case "$ID" in
+  ''|*[!A-Za-z0-9_-]*) die "invalid id" ;;
+esac
+[ "${#ID}" -le 32 ] || die "invalid id"
+case "$ACTION" in
+  on|off|status|detail) ;;
+  *) die "usage: mudimodem-toggle <id> on|off|status|detail" ;;
+esac
+
+[ -f "$FILE" ] || die "no $FILE"
+
+# Read one string field of the entry with this id. Fails closed: a parse error,
+# a missing or empty field, a duplicate id (two matches) or a multi-line value
+# all count as "not configured".
+field() {
+  out=$("$JSONFILTER" -i "$FILE" -e "@.toggles[@.id='$ID'].$1" 2>/dev/null) || return 1
+  [ -n "$out" ] || return 1
+  n=$(printf '%s\n' "$out" | wc -l)
+  [ "$n" -eq 1 ] || return 1
+  printf '%s' "$out"
+}
+
+# The id itself must match exactly once (duplicate ids are a broken file).
+ids=$("$JSONFILTER" -i "$FILE" -e "@.toggles[@.id='$ID'].id" 2>/dev/null) || die "unreadable $FILE"
+[ "$(printf '%s\n' "$ids" | grep -c .)" -eq 1 ] || die "id not found or duplicated"
+
+LOCK="$STATE_DIR/$ID.lock.d"
+RESULT="$STATE_DIR/$ID.json"
+LOG="$STATE_DIR/$ID.log"
+DETAIL="$STATE_DIR/$ID.detail"
+
+# Refresh the detail file. No "detail" field: remove any old file. A failing or
+# silent command still records the attempt (empty text), so the backend does
+# not start a new refresh on every poll.
+run_detail() {
+  dcmd=$(field detail) || { rm -f "$DETAIL"; return 0; }
+  "$TIMEOUT_BIN" "$DETAIL_TIMEOUT" sh -c "$dcmd" > "$DETAIL.out" 2>/dev/null </dev/null
+  txt=$(head -n 1 "$DETAIL.out" 2>/dev/null | tr '\t' ' ' | tr -d '"\\' | tr -cd ' -~' | cut -c1-64)
+  rm -f "$DETAIL.out"
+  printf '%s %s\n' "$(date +%s)" "$txt" > "$DETAIL.tmp" && mv -f "$DETAIL.tmp" "$DETAIL"
+}
+
+if [ "$ACTION" = "status" ]; then
+  cmd=$(field status) || { echo unknown; exit 2; }
+  if "$TIMEOUT_BIN" "$STATUS_TIMEOUT" sh -c "$cmd" >/dev/null 2>&1; then
+    echo on; exit 0
+  fi
+  echo off; exit 1
+fi
+
+if [ "$ACTION" = "detail" ]; then
+  mkdir -p "$STATE_DIR" || die "cannot create $STATE_DIR"
+  [ -d "$LOCK" ] && exit 0   # switching: the on/off run handles the detail file
+  DLOCK="$STATE_DIR/$ID.detail.lock.d"
+  if [ -d "$DLOCK" ] && [ -n "$(find "$DLOCK" -maxdepth 0 -type d -mmin "+$DETAIL_STALE_MIN" 2>/dev/null)" ]; then
+    rmdir "$DLOCK" 2>/dev/null || true
+  fi
+  mkdir "$DLOCK" 2>/dev/null || exit 0   # a refresh is already running
+  trap 'rmdir "$DLOCK" 2>/dev/null || true' EXIT
+  run_detail
+  exit 0
+fi
+
+cmd=$(field "$ACTION") || die "no $ACTION command for $ID"
+secs=$(field timeout) || secs=60
+case "$secs" in ''|*[!0-9]*) secs=60 ;; esac
+[ "$secs" -ge 1 ] 2>/dev/null || secs=60
+[ "$secs" -le 600 ] || secs=600
+
+mkdir -p "$STATE_DIR" || die "cannot create $STATE_DIR"
+
+# A run killed by SIGKILL/power loss cannot fire its trap. Reap an old lockdir
+# so the toggle does not wedge until the next reboot.
+if [ -d "$LOCK" ] && [ -n "$(find "$LOCK" -maxdepth 0 -type d -mmin "+$STALE_MIN" 2>/dev/null)" ]; then
+  rmdir "$LOCK" 2>/dev/null || true
+fi
+mkdir "$LOCK" 2>/dev/null || exit 0   # already switching: no-op
+trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
+
+rm -f "$RESULT"
+: > "$LOG"
+"$TIMEOUT_BIN" "$secs" sh -c "$cmd" >> "$LOG" 2>&1 </dev/null
+rc=$?
+
+ok=false; timed_out=false
+[ "$rc" -eq 0 ] && ok=true
+# GNU timeout exits 124; BusyBox reports the TERM signal (143).
+case "$rc" in 124|143) timed_out=true ;; esac
+# Last lines of output for the page: no quotes, backslashes or control chars.
+tail_txt=$(tail -n 4 "$LOG" 2>/dev/null | tr '\n\t' '  ' | tr -d '"\\' | tr -cd ' -~' | cut -c1-300)
+printf '{"ok":%s,"action":"%s","rc":%s,"timed_out":%s,"finished_at":%s,"output":"%s"}\n' \
+  "$ok" "$ACTION" "$rc" "$timed_out" "$(date +%s)" "$tail_txt" > "$RESULT.tmp" \
+  && mv -f "$RESULT.tmp" "$RESULT"
+# Still under the lock, so the page keeps "Switching..." until the detail line
+# for the new state is there.
+if [ "$ACTION" = on ] && [ "$ok" = true ]; then run_detail; else rm -f "$DETAIL"; fi
+[ "$ok" = true ]
