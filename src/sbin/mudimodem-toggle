@@ -95,7 +95,7 @@ ok=false; timed_out=false
 # GNU timeout exits 124; BusyBox reports the TERM signal (143).
 case "$rc" in 124|143) timed_out=true ;; esac
 # Last lines of output for the page: no quotes, backslashes or control chars.
-tail_txt=$(tail -n 4 "$LOG" 2>/dev/null | tr '\n\t' '  ' | tr -d '"\\' | tr -cd '[:print:]' | cut -c1-300)
+tail_txt=$(tail -n 4 "$LOG" 2>/dev/null | tr '\n\t' '  ' | tr -d '"\\' | tr -cd ' -~' | cut -c1-300)
 printf '{"ok":%s,"action":"%s","rc":%s,"timed_out":%s,"finished_at":%s,"output":"%s"}\n' \
   "$ok" "$ACTION" "$rc" "$timed_out" "$(date +%s)" "$tail_txt" > "$RESULT.tmp" \
   && mv -f "$RESULT.tmp" "$RESULT"

@@ -7,6 +7,7 @@
 -- points the toggles file, state dir and helper at a temp dir. The helper is a
 -- fake that records its argv and answers "status" from a per-id state file.
 
+local cjson = require "cjson"
 local T = os.tmpname()
 os.remove(T)
 os.execute("mkdir -p " .. T .. "/state")
@@ -91,7 +92,7 @@ for name, body in pairs(bad) do
   local g = M.get_toggles({})
   assert(g.configured == true, name .. ": configured true")
   assert(type(g.error) == "string" and g.error:find("toggles.json:", 1, true), name .. ": error expected")
-  assert(#g.toggles == 0, name .. ": no toggles on a broken file")
+  assert(g.toggles == cjson.empty_array, name .. ": no toggles on a broken file (encodes as [])")
   local st = M.set_toggle({ id = "a", state = "on" })
   assert(st.ok == false, name .. ": set_toggle must refuse")
 end
