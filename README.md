@@ -165,6 +165,9 @@ The card only appears once you create `/etc/mudimodem/toggles.json` on the route
   example the tunnel's public IP. The first output line is kept (printable ASCII, max 64
   chars), with a 5 s limit. It runs after a successful `on` and then in the background at most
   once a minute while the Config tab is open, so the page never waits for it. Needs `status`.
+  When any entry has `detail`, the open Config tab re-reads the card about every 30 s, which
+  also re-runs the `status` commands; without `detail` the card is only read on tab open and
+  while a switch runs.
 - At most 8 entries. A broken file (bad JSON, bad or duplicate id, missing command) shows an error
   instead of the switches.
 

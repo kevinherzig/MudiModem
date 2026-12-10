@@ -898,11 +898,15 @@ module.exports = {
       });
     },
     // Rides on the strip poll's timer (no timer of its own): while the Config
-    // tab shows the card, refresh it every TOGGLE_TICK_EVERY ticks so a state
-    // or detail line changed outside the page shows up. Skipped while a switch
-    // is pending (pollToggles already runs) or a fetch is still in flight.
+    // tab shows the card and some entry has a detail line, refresh it every
+    // TOGGLE_TICK_EVERY ticks so the line stays current. A file without detail
+    // is never re-polled (get_toggles runs every status command inline).
+    // Skipped while a switch is pending (pollToggles already runs) or a fetch
+    // is still in flight.
     toggleTick() {
       if (this.tab !== "config" || !this.toggles || !this.toggles.configured) return;
+      var list = this.toggles.toggles || [];
+      if (!list.some(function (t) { return t && t.has_detail === true; })) return;
       if (this.toggleFetching || this.anyTogglePending()) return;
       this.toggleTicks++;
       if (this.toggleTicks < this.TOGGLE_TICK_EVERY) return;

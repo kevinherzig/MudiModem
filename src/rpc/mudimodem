@@ -1967,8 +1967,10 @@ function M.get_toggles(args)
       end
       if txt and txt ~= "" then detail = txt end
     end
+    -- has_detail (a boolean, never the command) lets the page refresh the card
+    -- periodically only for files that use detail.
     out[#out + 1] = { id = t.id, name = t.name, state = state, busy = busy,
-                      detail = detail,
+                      detail = detail, has_detail = t.has_detail,
                       last = toggle_last(t.id) or cjson.null }
   end
   return { configured = true, toggles = (#out > 0) and out or cjson.empty_array }
