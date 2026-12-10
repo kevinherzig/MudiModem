@@ -664,6 +664,7 @@ MudiModem/
 ├── test/lcddeps.test.sh         ← stubbed opkg/python3: sentinel, no-op interpreter, ordering, force-reinstall, deferral
 ├── test/pydeps-boot.test.sh     ← collectd/speedtestd defer when check-runtime fails; no procd instance
 ├── test/rollback.test.sh        ← snapshots under /etc/mudimodem/rollback, prune, legacy /root move
+├── test/install-order.test.sh   ← install.sh defines fetch/grab before the snapshot call
 ├── test/battery-chunk.test.js       ← evals the battery chunk; lane domains, reduce, gaps
 ├── test/backend-battery-history.test.lua
 ├── test/test_collectd.py        ← collectd broadcast socket + latest.json test
@@ -940,3 +941,11 @@ MudiModem/
 - ✅ **Deploy snapshots live under `/etc/mudimodem/rollback` (1.8.4).** Two newest code copies,
   large files skipped, `/root` is not a destination. `test/rollback.test.sh`. Not confirmed
   on hardware.
+- ✅ **install.sh defines `fetch`/`grab` before the rollback snapshot (1.8.5, issue #18).**
+  On 1.8.4 the snapshot step was the first caller of `grab`, and the helpers were
+  defined further down the file. POSIX `sh` does not hoist functions, so `set -e`
+  aborted there with `grab: not found` (rc 127). A fresh install or a self-update
+  wrote nothing and left the previous version in place. `fetch` and `grab` now
+  come first. `test/install-order.test.sh` runs the script under stubs through
+  that step and checks every installer shell function is defined before it is
+  called. Not confirmed on hardware.

@@ -20,9 +20,19 @@ case "$MODEL" in
   *) echo "REFUSING: this is not a GL-E5800 (got: '${MODEL:-unknown}')" >&2; exit 1 ;;
 esac
 
+# POSIX sh does not hoist functions, and `set -e` aborts on the first missing
+# command. fetch/grab have to exist before the snapshot below — it is their
+# first caller (issue #18). curl -f makes a bad HTTP status abort the fetch.
+fetch() { curl -fsSL "$BASE/$1"; }
+
+# Fetch a source file to a temp path first, so a mid-stream curl failure can't
+# leave a truncated file in place (POSIX sh has no pipefail).
+grab() { tmp=$(mktemp); fetch "$1" > "$tmp" || { echo "fetch failed: $1" >&2; rm -f "$tmp"; exit 1; }; }
+
 # Previous code, before this install overwrites it. A keep-settings FOTA does
 # not preserve the root home directory, so the snapshot lives under
-# /etc/mudimodem/rollback (keep.d). A failure here must not abort the install.
+# /etc/mudimodem/rollback (keep.d). A failure of the snapshot command itself
+# must not abort the install.
 echo "snapshotting the installed files:"
 grab src/sbin/mudimodem-rollback
 if sh "$tmp" snapshot; then
@@ -31,12 +41,6 @@ else
   echo "  snapshot failed; continuing" >&2
 fi
 rm -f "$tmp"
-
-fetch() { curl -fsSL "$BASE/$1"; }   # curl -f => nonzero on HTTP error => set -e aborts
-
-# Fetch a source file to a temp path first, so a mid-stream curl failure can't
-# leave a truncated file in place (POSIX sh has no pipefail).
-grab() { tmp=$(mktemp); fetch "$1" > "$tmp" || { echo "fetch failed: $1" >&2; rm -f "$tmp"; exit 1; }; }
 
 gz_install()  { grab "$1"; gzip -9 -c "$tmp" > "$2"; rm -f "$tmp"; echo "  $2"; }         # $1 src, $2 .gz target
 cp_install()  { grab "$1"; cat "$tmp" > "$2"; chmod "$3" "$2"; rm -f "$tmp"; echo "  $2"; } # $1 src, $2 target, $3 mode
