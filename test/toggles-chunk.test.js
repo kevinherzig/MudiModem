@@ -244,7 +244,14 @@ test('card refresh rides on the strip timer: config tab only, every 3rd tick, ne
   const vm = makeVm(loadChunk());
   let n = 0;
   vm.fetchToggles = () => { n++; return Promise.resolve(); };
+  // A file without detail is never re-polled, even on the Config tab.
   vm.toggles = XRAY_OFF;
+  vm.tab = 'config';
+  for (let i = 0; i < 6; i++) vm.toggleTick();
+  assert.strictEqual(n, 0, 'no has_detail => no periodic refresh');
+  vm.toggles = { configured: true, toggles: [
+    { id: 'xray', name: 'Xray', state: 'off', busy: false, has_detail: true, detail: null, last: null }] };
+  vm.toggleTicks = 0;
   vm.tab = 'status';
   for (let i = 0; i < 6; i++) vm.toggleTick();
   assert.strictEqual(n, 0, 'other tab => no refresh');

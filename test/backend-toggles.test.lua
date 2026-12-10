@@ -173,6 +173,8 @@ put_detail(5, "198.51.100.4")
 r = M.get_toggles({})
 assert(r.toggles[1].detail == "198.51.100.4", "fresh detail returned: " .. tostring(r.toggles[1].detail))
 assert(r.toggles[2].detail == cjson.null, "entry without detail => null")
+assert(r.toggles[1].has_detail == true and r.toggles[2].has_detail == false,
+  "has_detail flags which entries the page re-polls")
 assert(not cjson.encode(r):find("ifconfig", 1, true), "detail command must not be returned")
 os.execute("sleep 1")
 assert(not (read(ARGS) or ""):find("detail", 1, true), "fresh detail must not start a refresh")

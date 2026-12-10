@@ -950,7 +950,9 @@ MudiModem/
   writes `/tmp/mudimodem/toggles/<id>.detail` ("<epoch> <text>") after a successful `on` and on a
   detached `detail` refresh; `get_toggles` only reads it, and only while the state is on. The
   card refresh has **no timer of its own**: `toggleTick()` rides on the strip poll's
-  `setInterval` (every 3rd 10 s tick, Config tab only, skipped while a switch is pending).
+  `setInterval` (every 3rd 10 s tick, Config tab only, only when some entry reports
+  `has_detail`, skipped while a switch is pending). Without detail nothing is re-polled, because
+  `get_toggles` runs every `status` inline.
   ⚠️ BusyBox `tr` has no `[:print:]` class (it keeps those letters): use `tr -cd ' -~'`.
 - ✅ **Deploy snapshots live under `/etc/mudimodem/rollback` (1.8.4).** Two newest code copies,
   large files skipped, `/root` is not a destination. `test/rollback.test.sh`. Not confirmed
