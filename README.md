@@ -142,6 +142,8 @@ Battery charts rather than polling the modem itself, so the front panel costs th
 
 ### 🔀 Custom toggles
 
+![Custom toggles card](docs/screenshots/09-toggles.jpg)
+
 On/off switches for things you installed yourself (a VPN or tunnel client, AdGuard Home, a
 cron job, anything with a start and a stop script), shown as a card in the **Config** tab.
 The card only appears once you create `/etc/mudimodem/toggles.json` on the router:
