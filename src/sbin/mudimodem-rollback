@@ -44,6 +44,7 @@ default_files() {
 /usr/sbin/mudimodem-speedtestd
 /usr/sbin/mudimodem-revert
 /usr/sbin/mudimodem-selfupdate
+/usr/sbin/mudimodem-toggle
 /usr/sbin/mudimodem-lcddeps
 /usr/sbin/mudimodem-rollback
 /usr/bin/glbattlimit

@@ -36,6 +36,7 @@ FILES="
 /etc/init.d/mudimodem-speedtestd
 /usr/sbin/mudimodem-revert
 /usr/sbin/mudimodem-selfupdate
+/usr/sbin/mudimodem-toggle
 /usr/sbin/mudimodem-lcddeps
 /usr/sbin/mudimodem-rollback
 /etc/mudimodem/rollback
@@ -98,8 +99,21 @@ for p in $FILES; do
 done
 
 # Our own dirs + runtime state (pending-revert marker, version, battlimit,
-# speedtest history). Only remove if empty/ours.
-rm -rf /usr/lib/mudimodem /www/mudimodem /etc/mudimodem /usr/share/mudimodem 2>/dev/null || true
+# speedtest history). toggles.json is the owner's config: drop everything
+# else under /etc/mudimodem, keep that file, and remove the directory only
+# when nothing remains. MUDIMODEM_ETC overrides the directory in tests.
+purge_etc_mudimodem() {
+  dir="${MUDIMODEM_ETC:-/etc/mudimodem}"
+  [ -d "$dir" ] || return 0
+  find "$dir" -mindepth 1 -maxdepth 1 ! -name toggles.json -exec rm -rf {} +
+  if [ -f "$dir/toggles.json" ]; then
+    echo "kept $dir/toggles.json (custom toggles config, not removed)"
+  else
+    rmdir "$dir" 2>/dev/null || true
+  fi
+}
+purge_etc_mudimodem
+rm -rf /usr/lib/mudimodem /www/mudimodem /usr/share/mudimodem 2>/dev/null || true
 
 # De-register from sysupgrade.conf (drop exactly our lines, keep everything else).
 # Per-line loop is portable across busybox/GNU grep (multi-line -F is not).

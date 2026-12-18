@@ -102,6 +102,9 @@ echo "installing watchdog + validator + backend:"
 # and the validator must exist before nginx reloads the plugin (§8).
 cp_install src/sbin/mudimodem-revert  /usr/sbin/mudimodem-revert            0755
 cp_install src/sbin/mudimodem-selfupdate /usr/sbin/mudimodem-selfupdate     0755
+# Custom toggles helper. /etc/mudimodem/toggles.json is the user's file: never
+# created or overwritten here (it is kept by keep.d via /etc/mudimodem/).
+cp_install src/sbin/mudimodem-toggle  /usr/sbin/mudimodem-toggle            0755
 cp_install src/validator/mudimodem.lua /usr/share/gl-validator.d/mudimodem.lua 0644
 cp_install src/rpc/mudimodem          /usr/lib/oui-httpd/rpc/mudimodem       0644
 # RESTART not reload: nginx caches the plugin per worker; reload leaves stale
@@ -184,6 +187,7 @@ for p in \
   /etc/init.d/mudimodem-speedtestd \
   /usr/sbin/mudimodem-revert \
   /usr/sbin/mudimodem-selfupdate \
+  /usr/sbin/mudimodem-toggle \
   /usr/sbin/mudimodem-lcddeps \
   /usr/sbin/mudimodem-rollback \
   /etc/mudimodem/rollback \
