@@ -159,7 +159,7 @@ The card only appears once you create `/etc/mudimodem/toggles.json` on the route
 
 - `id`: 1-32 letters, digits, `-` or `_`. `name` is the label (defaults to the id).
 - `on` / `off`: shell commands, run as root. `timeout`: seconds, 1-600, default 60.
-- `status` (optional): exit code 0 means on, anything else off. It has a 3 s limit, keep it cheap.
+- `status` (optional): exit code 0 means on, anything else off. It has a 2 s limit, keep it cheap.
   Without it the state shows as Unknown.
 - `detail` (optional): one line of text shown next to the state while the switch is on, for
   example the tunnel's public IP. The first output line is kept (printable ASCII, max 64
@@ -177,7 +177,14 @@ failed run shows its exit code and the last lines of output. From a shell the sa
 directly: `mudimodem-toggle xray on`.
 
 The installer never creates or overwrites `toggles.json`, and `/etc/mudimodem/` is kept across
-MudiModem updates and keep-settings firmware upgrades.
+MudiModem updates and keep-settings firmware upgrades. Uninstall removes MudiModem's own files
+under that directory and leaves `toggles.json` in place.
+
+Make the file root-owned and mode `600` (`chmod 600`). The helper will not run commands from a
+group- or world-writable file. The last lines of a failed command are shown in the admin UI, so
+the scripts should not echo secrets. A command that ignores the timeout is then killed; a
+grandchild that the timed-out command started may keep running, because BusyBox `timeout` signals
+only the command itself.
 
 ---
 

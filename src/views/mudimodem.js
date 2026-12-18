@@ -151,6 +151,8 @@ module.exports = {
       togglePollTimer: null,
       togglePolls: 0,         // bounds the poll loop
       TOGGLE_POLL_MAX: 330,   // ~11 min at 2 s: covers the helper's 600 s cap
+      toggleIdlePolls: {},    // id -> consecutive not-busy, no-result polls
+      TOGGLE_IDLE_GRACE: 3,   // ~6 s: helper died before the lock or the result
       toggleFetching: false,  // a get_toggles is in flight (refresh tick skips)
       toggleTicks: 0,         // strip-poll ticks since the last card refresh
       TOGGLE_TICK_EVERY: 3,   // refresh the card every 3rd strip tick (~30 s)
@@ -915,10 +917,24 @@ module.exports = {
     },
     // A switch we started is resolved once the helper is no longer busy AND
     // has written a result (set_toggle deletes the old one before launching).
+    // Not busy and no result is normal for a poll or two (the helper has not
+    // taken its lock yet). After TOGGLE_IDLE_GRACE such polls the helper died
+    // on the way in and will never write one — stop, instead of waiting out
+    // TOGGLE_POLL_MAX.
     toggleResolved(id) {
       var list = (this.toggles && this.toggles.toggles) || [];
       for (var i = 0; i < list.length; i++) {
-        if (list[i].id === id) return !list[i].busy && !!list[i].last;
+        if (list[i].id !== id) continue;
+        var t = list[i];
+        if (t.busy) { this.toggleIdlePolls[id] = 0; return false; }
+        if (t.last) return true;
+        var n = (this.toggleIdlePolls[id] || 0) + 1;
+        this.toggleIdlePolls[id] = n;
+        if (n >= (this.TOGGLE_IDLE_GRACE || 3)) {
+          this.toggleErr = "The toggle helper stopped without a result. Check toggles.json on the router.";
+          return true;
+        }
+        return false;
       }
       return true;   // entry vanished (file edited): nothing left to wait for
     },
@@ -934,8 +950,18 @@ module.exports = {
       this.togglePollTimer = setTimeout(function () {
         if (self.pollStopped) return;
         self.togglePolls++;
-        self.fetchToggles().then(function () {
+        self.fetchToggles().then(function (r) {
           if (self.pollStopped) return;
+          // A missed poll is not "the helper died". Don't burn the grace window.
+          if (!r) {
+            if (self.togglePolls >= self.TOGGLE_POLL_MAX) {
+              self.togglePending = {};
+              self.toggleErr = "No result from the toggle helper - reload the page to see the current state.";
+              return;
+            }
+            self.pollToggles();
+            return;
+          }
           var pending = {};
           for (var id in self.togglePending) {
             if (Object.prototype.hasOwnProperty.call(self.togglePending, id) &&
@@ -956,6 +982,7 @@ module.exports = {
       var self = this;
       if (this.togglePending[id] || typeof window === "undefined" || !window.$rpcRequest) return Promise.resolve();
       this.toggleErr = "";
+      this.toggleIdlePolls[id] = 0;
       var p = {}; for (var k in this.togglePending) p[k] = this.togglePending[k];
       p[id] = true;
       this.togglePending = p;

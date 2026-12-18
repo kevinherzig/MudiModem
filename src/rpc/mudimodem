@@ -1821,12 +1821,21 @@ end
 -- /etc/mudimodem/ is in keep.d; the installer never creates or overwrites the
 -- file. Execution is /usr/sbin/mudimodem-toggle: on/off run detached with a
 -- hard timeout (set_toggle returns at once, the page polls get_toggles, like
--- self_update); status runs inline with a short hard timeout, at most
--- TOGGLES_MAX entries, so get_toggles stays bounded. No ubus here.
+-- self_update); status runs inline with a 2 s cap (the helper's timeout -k),
+-- and the loop stops starting new status commands after TOGGLE_STATUS_BUDGET
+-- seconds. Eight hung statuses must not hold this worker anywhere near the
+-- 20 s UI timeout. No ubus here.
 -- Env re-read each call so the isolation test can override after dofile.
 
 local TOGGLES_MAX = 8
 local TOGGLE_ID_PAT = "^[%w_%-]+$"
+-- Per status command, passed to the helper as MUDIMODEM_TOGGLE_STATUS_TIMEOUT.
+-- The helper escalates SIGTERM to SIGKILL, so a command that ignores TERM
+-- still returns. The budget is wall-clock for the whole get_toggles call:
+-- io.popen cannot be interrupted, so a command already started can overrun
+-- by one cap, and nothing past the budget is started.
+local TOGGLE_STATUS_SECS = 2
+local TOGGLE_STATUS_BUDGET = 8
 -- Optional "detail" line (e.g. a public IP): the helper writes it to
 -- <state>/<id>.detail; get_toggles only reads that file and starts a detached
 -- refresh once it is older than this, so /rpc never waits on the command.
@@ -1917,7 +1926,8 @@ end
 -- id is validated against TOGGLE_ID_PAT before it gets here, so it needs no
 -- quoting; the binary path comes from a constant / test env.
 local function toggle_status(id)
-  local p = io.popen(toggle_bin() .. " " .. id .. " status 2>/dev/null")
+  local p = io.popen("MUDIMODEM_TOGGLE_STATUS_TIMEOUT=" .. TOGGLE_STATUS_SECS
+    .. " " .. toggle_bin() .. " " .. id .. " status 2>/dev/null")
   if not p then return "unknown" end
   local s = (p:read("*a") or ""):match("^%s*(%a+)") or ""
   p:close()
@@ -1951,11 +1961,15 @@ function M.get_toggles(args)
     return { configured = false, toggles = cjson.empty_array }
   end
   local out = {}
+  local budget_at = os.time() + TOGGLE_STATUS_BUDGET
   for _, t in ipairs(list) do
     local busy = toggle_busy(t.id)
     local state = "unknown"
     if busy then state = "switching"
-    elseif t.has_status then state = toggle_status(t.id) end
+    elseif t.has_status then
+      if os.time() >= budget_at then state = "unknown"
+      else state = toggle_status(t.id) end
+    end
     -- Detail only while on: an off tunnel has no address worth showing, and a
     -- command that talks to the network should not run while nothing needs it.
     local detail = cjson.null

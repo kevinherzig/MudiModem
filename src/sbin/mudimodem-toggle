@@ -14,7 +14,9 @@
 # on/off: atomic lockdir per id (a second click is a no-op), hard timeout from
 # the entry ("timeout", 1..600 s, default 60), result JSON + output log in
 # STATE_DIR (tmpfs: a reboot clears a stale lock). The rpc backend polls them.
-# status: hard timeout STATUS_TIMEOUT (default 3 s); exit 0 means on.
+# An early failure (missing file, unknown id, no command) still writes that
+# result when the id is a safe filename, so the page does not poll until the
+# cap. status: hard timeout STATUS_TIMEOUT (default 2 s); exit 0 means on.
 # detail: optional one-line text shown next to the state (e.g. a public IP).
 # Hard timeout DETAIL_TIMEOUT (default 5 s); the first output line, printable
 # ASCII only, max 64 chars, goes to STATE_DIR/<id>.detail as "<epoch> <text>".
@@ -22,21 +24,59 @@
 # that file and starts a detached refresh when it is older than 60 s, so a slow
 # or networked detail command never blocks /rpc.
 #
+# Every timeout is `timeout -k KILL_AFTER SECS`. OpenWrt 23.05's BusyBox 1.36
+# and GNU timeout both accept -k: SIGTERM at SECS, then SIGKILL if it is still
+# alive KILL_AFTER seconds later. Without the escalation a command that ignores
+# TERM holds the on/off lock, or the nginx worker during status, until it
+# exits on its own. BusyBox signals only that one process, so a grandchild
+# that left its process group can keep running.
+#
 # Env (tests): MUDIMODEM_TOGGLES_FILE, MUDIMODEM_TOGGLE_STATE,
 # MUDIMODEM_JSONFILTER, MUDIMODEM_TIMEOUT_BIN, MUDIMODEM_TOGGLE_STATUS_TIMEOUT,
-# MUDIMODEM_TOGGLE_DETAIL_TIMEOUT.
+# MUDIMODEM_TOGGLE_DETAIL_TIMEOUT, MUDIMODEM_TOGGLE_KILL_AFTER.
 set -u
 
 FILE="${MUDIMODEM_TOGGLES_FILE:-/etc/mudimodem/toggles.json}"
 STATE_DIR="${MUDIMODEM_TOGGLE_STATE:-/tmp/mudimodem/toggles}"
 JSONFILTER="${MUDIMODEM_JSONFILTER:-jsonfilter}"
 TIMEOUT_BIN="${MUDIMODEM_TIMEOUT_BIN:-timeout}"
-STATUS_TIMEOUT="${MUDIMODEM_TOGGLE_STATUS_TIMEOUT:-3}"
+STATUS_TIMEOUT="${MUDIMODEM_TOGGLE_STATUS_TIMEOUT:-2}"
 DETAIL_TIMEOUT="${MUDIMODEM_TOGGLE_DETAIL_TIMEOUT:-5}"
+KILL_AFTER="${MUDIMODEM_TOGGLE_KILL_AFTER:-2}"
 STALE_MIN=15   # > max timeout (600 s): a lockdir older than this is from a killed run
 DETAIL_STALE_MIN=2   # > DETAIL_TIMEOUT: an older detail lockdir is from a killed run
 
-die() { echo "mudimodem-toggle: $*" >&2; exit 2; }
+# on/off only. status/detail must not clobber the last switch result, and an
+# id that failed the filename check must not be used as a path.
+write_failed_result() {
+  case "$ACTION" in on|off) ;; *) return 0 ;; esac
+  case "$ID" in ''|*[!A-Za-z0-9_-]*) return 0 ;; esac
+  [ "${#ID}" -le 32 ] || return 0
+  mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+  msg=$(printf '%s' "$*" | tr '\n\t' '  ' | tr -d '"\\' | tr -cd ' -~' | cut -c1-300)
+  dest="$STATE_DIR/$ID.json"
+  tmp="$dest.tmp.$$"
+  printf '{"ok":false,"action":"%s","rc":2,"timed_out":false,"finished_at":%s,"output":"%s"}\n' \
+    "$ACTION" "$(date +%s)" "$msg" > "$tmp" && mv -f "$tmp" "$dest"
+  rm -f "$tmp"
+}
+
+die() { echo "mudimodem-toggle: $*" >&2; write_failed_result "$*"; exit 2; }
+
+# Commands run as root. Group-write is mode character 6, other-write is 9
+# (`-rwxrwxrwx`). `ls -ldL` follows a symlink to the file we actually read.
+# BusyBox ls and GNU ls both print that string.
+refuse_loose_config() {
+  mode=$(ls -ldL "$FILE" 2>/dev/null | cut -d' ' -f1)
+  case "$mode" in
+    -*) ;;
+    *) die "refusing to run commands: cannot read mode of $FILE" ;;
+  esac
+  bits=$(printf '%s' "$mode" | cut -c6,9)
+  case "$bits" in
+    *w*) die "refusing to run commands: $FILE is group- or world-writable (chmod 600, root-owned)" ;;
+  esac
+}
 
 ID="${1:-}"
 ACTION="${2:-}"
@@ -53,6 +93,7 @@ case "$ACTION" in
 esac
 
 [ -f "$FILE" ] || die "no $FILE"
+refuse_loose_config
 
 # Read one string field of the entry with this id. Fails closed: a parse error,
 # a missing or empty field, a duplicate id (two matches) or a multi-line value
@@ -79,15 +120,20 @@ DETAIL="$STATE_DIR/$ID.detail"
 # not start a new refresh on every poll.
 run_detail() {
   dcmd=$(field detail) || { rm -f "$DETAIL"; return 0; }
-  "$TIMEOUT_BIN" "$DETAIL_TIMEOUT" sh -c "$dcmd" > "$DETAIL.out" 2>/dev/null </dev/null
-  txt=$(head -n 1 "$DETAIL.out" 2>/dev/null | tr '\t' ' ' | tr -d '"\\' | tr -cd ' -~' | cut -c1-64)
-  rm -f "$DETAIL.out"
-  printf '%s %s\n' "$(date +%s)" "$txt" > "$DETAIL.tmp" && mv -f "$DETAIL.tmp" "$DETAIL"
+  # PID-scoped temps: a detail refresh and the on/off run can overlap, and a
+  # shared DETAIL.out would mix their output.
+  dout="$DETAIL.out.$$"
+  dtmp="$DETAIL.tmp.$$"
+  "$TIMEOUT_BIN" -k "$KILL_AFTER" "$DETAIL_TIMEOUT" sh -c "$dcmd" > "$dout" 2>/dev/null </dev/null
+  txt=$(head -n 1 "$dout" 2>/dev/null | tr '\t' ' ' | tr -d '"\\' | tr -cd ' -~' | cut -c1-64)
+  rm -f "$dout"
+  printf '%s %s\n' "$(date +%s)" "$txt" > "$dtmp" && mv -f "$dtmp" "$DETAIL"
+  rm -f "$dtmp"
 }
 
 if [ "$ACTION" = "status" ]; then
   cmd=$(field status) || { echo unknown; exit 2; }
-  if "$TIMEOUT_BIN" "$STATUS_TIMEOUT" sh -c "$cmd" >/dev/null 2>&1; then
+  if "$TIMEOUT_BIN" -k "$KILL_AFTER" "$STATUS_TIMEOUT" sh -c "$cmd" >/dev/null 2>&1; then
     echo on; exit 0
   fi
   echo off; exit 1
@@ -124,18 +170,21 @@ trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
 
 rm -f "$RESULT"
 : > "$LOG"
-"$TIMEOUT_BIN" "$secs" sh -c "$cmd" >> "$LOG" 2>&1 </dev/null
+"$TIMEOUT_BIN" -k "$KILL_AFTER" "$secs" sh -c "$cmd" >> "$LOG" 2>&1 </dev/null
 rc=$?
 
 ok=false; timed_out=false
 [ "$rc" -eq 0 ] && ok=true
-# GNU timeout exits 124; BusyBox reports the TERM signal (143).
-case "$rc" in 124|143) timed_out=true ;; esac
+# GNU timeout exits 124 on TERM. BusyBox has exec'd the command, so TERM is
+# 143 (128+15). SIGKILL from -k is 137 (128+9) on both.
+case "$rc" in 124|137|143) timed_out=true ;; esac
 # Last lines of output for the page: no quotes, backslashes or control chars.
 tail_txt=$(tail -n 4 "$LOG" 2>/dev/null | tr '\n\t' '  ' | tr -d '"\\' | tr -cd ' -~' | cut -c1-300)
+rtmp="$RESULT.tmp.$$"
 printf '{"ok":%s,"action":"%s","rc":%s,"timed_out":%s,"finished_at":%s,"output":"%s"}\n' \
-  "$ok" "$ACTION" "$rc" "$timed_out" "$(date +%s)" "$tail_txt" > "$RESULT.tmp" \
-  && mv -f "$RESULT.tmp" "$RESULT"
+  "$ok" "$ACTION" "$rc" "$timed_out" "$(date +%s)" "$tail_txt" > "$rtmp" \
+  && mv -f "$rtmp" "$RESULT"
+rm -f "$rtmp"
 # Still under the lock, so the page keeps "Switching..." until the detail line
 # for the new state is there.
 if [ "$ACTION" = on ] && [ "$ok" = true ]; then run_detail; else rm -f "$DETAIL"; fi

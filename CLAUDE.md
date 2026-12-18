@@ -164,7 +164,7 @@ return { get_config = function(args) ... end, set_config = function(args) ... en
 | `/usr/share/oui/menu.d/mudimodem.json` | menu registration **+ `global_sockets`** (§2) — the read path |
 | `/usr/sbin/mudimodem-revert` | detached auto-revert watchdog + ssh panic-restore |
 | `/usr/sbin/mudimodem-lcddeps` | Python dep guard + post-FOTA self-heal (§9). **Single source of truth for the package list.** `check` is the LCD imports; `check-runtime` is the interpreter only. install.sh, the LCD inits, collectd, and speedtestd all call it |
-| `/usr/sbin/mudimodem-toggle` | Custom toggles helper: `<id> on`, `off`, `status` or `detail` from `/etc/mudimodem/toggles.json` (user file, never written by install). on/off run detached from `set_toggle` with a hard timeout, lock + result in `/tmp/mudimodem/toggles/`; `get_toggles` runs `status` inline (3 s cap, max 8 entries) and only reads `<id>.detail`, starting a detached `detail` refresh when it is older than 60 s |
+| `/usr/sbin/mudimodem-toggle` | Custom toggles helper: `<id> on`, `off`, `status` or `detail` from `/etc/mudimodem/toggles.json` (user file, never written by install; uninstall keeps it). on/off run detached from `set_toggle` with a hard timeout (`timeout -k` escalates to KILL), lock + result in `/tmp/mudimodem/toggles/`; an early failure still writes that result. `get_toggles` runs `status` inline (2 s cap, 8 s budget for the whole call, max 8 entries) and only reads `<id>.detail`, starting a detached `detail` refresh when it is older than 60 s |
 | `/usr/sbin/mudimodem-rollback` | Deploy/install snapshot of the previous code under `/etc/mudimodem/rollback` (FOTA-kept, pruned to 2). Not `/root` |
 | `/www/mudimodem/at-library.json.gz` | community AT command library (§7a); static, axios-fetched |
 | `/usr/lib/mudimodem/mudimodem-at.py` | our own AT channel on `/dev/at_mdm0` (§7a); backend spawns it |
@@ -666,6 +666,7 @@ MudiModem/
 ├── test/pydeps-boot.test.sh     ← collectd/speedtestd defer when check-runtime fails; no procd instance
 ├── test/rollback.test.sh        ← snapshots under /etc/mudimodem/rollback, prune, legacy /root move
 ├── test/install-order.test.sh   ← install.sh defines fetch/grab before the snapshot call
+├── test/uninstall-toggles.test.sh ← uninstall keeps toggles.json, drops the rest of /etc/mudimodem
 ├── test/battery-chunk.test.js       ← evals the battery chunk; lane domains, reduce, gaps
 ├── test/backend-battery-history.test.lua
 ├── test/test_collectd.py        ← collectd broadcast socket + latest.json test
@@ -966,3 +967,14 @@ MudiModem/
   come first. `test/install-order.test.sh` runs the script under stubs through
   that step and checks every installer shell function is defined before it is
   called. Not confirmed on hardware.
+- ✅ **Custom toggles card in the Config tab (1.9.0, #16).** Ships ChiliApple's
+  card from PR #17 (including the optional detail line) on 1.8.5. Review fixes
+  on top: an early helper failure writes a failed result, and the page also
+  gives up after a few polls that are not busy and have no result, so
+  "Switching..." cannot sit until the ~11 min poll cap. `get_toggles` caps each
+  status at 2 s and stops starting more after an 8 s budget. `timeout -k`
+  (BusyBox 1.36 on OpenWrt 23.05, and GNU) sends KILL if SIGTERM is ignored.
+  Uninstall keeps `/etc/mudimodem/toggles.json` and removes the directory only
+  when it is empty. The helper refuses a group- or world-writable toggles file.
+  Tests: `test/toggle.test.sh`, `test/uninstall-toggles.test.sh`,
+  `test/toggles-chunk.test.js`. Not confirmed on hardware.

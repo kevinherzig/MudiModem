@@ -185,6 +185,75 @@ test('setToggle sends only id + state, then polls until a result exists', async 
   } finally { timers.restore(); unstub(); }
 });
 
+test('early helper failure ends Switching on the next poll', async () => {
+  const comp = loadChunk();
+  const vm = makeVm(comp);
+  vm.toggles = XRAY_OFF;
+  const timers = fakeTimers();
+  const failed = { configured: true, toggles: [{ id: 'xray', name: 'X', state: 'off', busy: false,
+    last: { ok: false, action: 'on', rc: 2, timed_out: false, output: 'no on command for xray' } }] };
+  stubRpc([{ ok: true, started: true }, failed]);
+  try {
+    await vm.setToggle('xray', 'on');
+    assert.strictEqual(vm.togglePending.xray, true);
+    timers.run(); await tick(); await tick();
+    assert.ok(!vm.togglePending.xray, 'a failed result resolves immediately');
+    const txt = textOf(vm.renderToggles(h));
+    assert.ok(!txt.includes('Switching'), 'card must not stay on Switching');
+    assert.ok(txt.includes('no on command'));
+    assert.strictEqual(timers.run(), 0, 'polling stopped');
+  } finally { timers.restore(); unstub(); }
+});
+
+test('not-busy with no result gives up after the grace window, not TOGGLE_POLL_MAX', async () => {
+  const comp = loadChunk();
+  const vm = makeVm(comp);
+  vm.toggles = XRAY_OFF;
+  vm.TOGGLE_POLL_MAX = 330;
+  const timers = fakeTimers();
+  const idle = { configured: true, toggles: [{ id: 'xray', name: 'X', state: 'off', busy: false, last: null }] };
+  const replies = [{ ok: true, started: true }];
+  for (let i = 0; i < vm.TOGGLE_IDLE_GRACE + 2; i++) replies.push(idle);
+  stubRpc(replies);
+  try {
+    await vm.setToggle('xray', 'on');
+    for (let i = 1; i < vm.TOGGLE_IDLE_GRACE; i++) {
+      timers.run(); await tick(); await tick();
+      assert.strictEqual(vm.togglePending.xray, true, 'still waiting inside the grace window (poll ' + i + ')');
+    }
+    timers.run(); await tick(); await tick();
+    assert.ok(!vm.togglePending.xray, 'grace window ends the wait');
+    assert.ok(vm.toggleErr.includes('stopped without a result'));
+    assert.ok(!vm.toggleErr.includes('reload the page'), 'must not be the 11-minute poll-cap error');
+    const txt = textOf(vm.renderToggles(h));
+    assert.ok(!txt.includes('Switching'));
+    assert.ok(txt.includes('stopped without a result'));
+    assert.strictEqual(timers.run(), 0, 'polling stopped well short of TOGGLE_POLL_MAX');
+  } finally { timers.restore(); unstub(); }
+});
+
+test('a missed poll does not burn the idle grace window', async () => {
+  const comp = loadChunk();
+  const vm = makeVm(comp);
+  vm.toggles = XRAY_OFF;
+  vm.TOGGLE_IDLE_GRACE = 2;
+  const timers = fakeTimers();
+  const done = { configured: true, toggles: [{ id: 'xray', name: 'X', state: 'on', busy: false,
+    last: { ok: true, action: 'on', rc: 0, timed_out: false, output: '' } }] };
+  stubRpc([{ ok: true, started: true }, null, null, done]);
+  try {
+    await vm.setToggle('xray', 'on');
+    timers.run(); await tick(); await tick();
+    timers.run(); await tick(); await tick();
+    assert.strictEqual(vm.togglePending.xray, true, 'two missed polls are not a dead helper');
+    assert.strictEqual(vm.toggleErr, '');
+    timers.run(); await tick(); await tick();
+    assert.ok(!vm.togglePending.xray);
+    assert.strictEqual(vm.toggleErr, '');
+    assert.strictEqual(vm.toggles.toggles[0].state, 'on');
+  } finally { timers.restore(); unstub(); }
+});
+
 test('a rejected set_toggle clears pending and shows the backend error', async () => {
   const comp = loadChunk();
   const vm = makeVm(comp);

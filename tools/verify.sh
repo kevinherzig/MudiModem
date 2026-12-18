@@ -47,6 +47,7 @@ sh test/lcddeps.test.sh
 sh test/pydeps-boot.test.sh
 sh test/rollback.test.sh
 sh test/toggle.test.sh
+sh test/uninstall-toggles.test.sh
 sh test/test_install_wiring.sh
 sh test/install-order.test.sh
 echo "   local tests ok"

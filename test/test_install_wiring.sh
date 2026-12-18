@@ -39,11 +39,14 @@ grep -q '/usr/sbin/mudimodem-toggle' uninstall.sh    || fail "uninstall.sh must 
 grep -qxF '/usr/sbin/mudimodem-toggle' src/upgrade/keep.d/mudimodem || fail "keep.d must list mudimodem-toggle"
 grep -q 'src/sbin/mudimodem-toggle' tools/deploy.sh  || fail "deploy.sh must install mudimodem-toggle"
 grep -qxF '/usr/sbin/mudimodem-toggle' src/sbin/mudimodem-rollback || fail "rollback must snapshot mudimodem-toggle"
-for f in install.sh tools/deploy.sh uninstall.sh; do
+for f in install.sh tools/deploy.sh; do
   # Only comments may mention it: no command line may write or delete it.
   grep -v '^[[:space:]]*#' "$f" | grep -q 'toggles\.json' \
     && fail "$f must never create, overwrite or remove /etc/mudimodem/toggles.json"
 done
+# uninstall.sh names the file so it can keep it. It must not delete it.
+grep -v '^[[:space:]]*#' uninstall.sh | grep -E 'rm[[:space:]].*toggles\.json' \
+  && fail "uninstall.sh must not remove /etc/mudimodem/toggles.json"
 
 # --- speedtest (parity with deploy.sh) ---
 grep -q 'src/views/mudimodem-speedtest.js' install.sh || fail "install.sh must install speedtest chunk"

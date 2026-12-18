@@ -42,6 +42,8 @@ cat > "$T/toggles.json" <<EOF
  {"id":"slowdetail","on":"true","off":"true","detail":"sleep 5; echo late"},
  {"id":"longdetail","on":"true","off":"true","detail":"printf '%070d' 0"},
  {"id":"failon","on":"exit 1","off":"true","detail":"echo never"},
+ {"id":"noon","name":"No on","off":"true"},
+ {"id":"stubborn","name":"Ignores TERM","on":"trap '' TERM; while true; do :; done","off":"true","timeout":1},
  {"id":"dup","on":"true","off":"true"},
  {"id":"dup","on":"true","off":"true"}
 ]}
@@ -56,7 +58,16 @@ run "" on 2>/dev/null;       [ $? -eq 2 ] || fail "empty id must be rejected"
 run "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" on 2>/dev/null; [ $? -eq 2 ] || fail "33-char id must be rejected"
 run flag reboot 2>/dev/null; [ $? -eq 2 ] || fail "unknown action must be rejected"
 run missing on 2>/dev/null;  [ $? -eq 2 ] || fail "unknown id must be rejected"
+grep -q '"ok":false' "$T/state/missing.json" || fail "unknown id must record a failed result ($(ls "$T/state" 2>/dev/null))"
+grep -q '"output":' "$T/state/missing.json" || fail "unknown id result missing reason ($(cat "$T/state/missing.json"))"
 run dup on 2>/dev/null;      [ $? -eq 2 ] || fail "duplicate id must be rejected"
+grep -q '"ok":false' "$T/state/dup.json" || fail "duplicate id must record a failed result"
+run noon on 2>/dev/null;     [ $? -eq 2 ] || fail "missing on command must be rejected"
+grep -q '"ok":false' "$T/state/noon.json" || fail "missing command must record a failed result"
+grep -q 'no on command' "$T/state/noon.json" || fail "missing command reason not recorded ($(cat "$T/state/noon.json"))"
+# A bad id is not a safe filename: do not create a result for it.
+run "a b" on 2>/dev/null
+find "$T/state" -name '* *' | grep -q . && fail "invalid id must not create a result file"
 
 # --- status before / after on / after off ---
 [ "$(run flag status)" = off ] || fail "status should be off initially"
@@ -85,6 +96,21 @@ run slow on && fail "timed-out command must exit nonzero"
 [ $(( $(date +%s) - start )) -lt 4 ] || fail "timeout not enforced"
 grep -q '"timed_out":true' "$T/state/slow.json" || fail "timeout not flagged ($(cat "$T/state/slow.json"))"
 
+# --- a command that ignores SIGTERM is killed, not left holding the lock ---
+# The trap is in the shell timeout execs (`sh -c`), so -k's SIGKILL hits that
+# process on both GNU timeout and BusyBox timeout. Outer timeout is only a
+# backstop so a missing -k cannot hang the suite.
+start=$(date +%s)
+timeout -k 2 8 sh "$SCRIPT" stubborn on >/dev/null 2>&1
+rc=$?
+elapsed=$(( $(date +%s) - start ))
+[ "$rc" -ne 0 ] || fail "TERM-ignoring command must exit nonzero"
+[ "$elapsed" -lt 8 ] || fail "KILL escalation did not stop a TERM-ignoring command (${elapsed}s)"
+grep -q '"timed_out":true' "$T/state/stubborn.json" || fail "KILL not flagged timed_out ($(cat "$T/state/stubborn.json"))"
+grep -Eq '"rc":137' "$T/state/stubborn.json" || fail "expected SIGKILL rc 137 ($(cat "$T/state/stubborn.json"))"
+[ -d "$T/state/stubborn.lock.d" ] && fail "lock left behind after KILL"
+grep -q -- '-k' "$SCRIPT" || fail "helper must pass -k to timeout"
+
 # --- existing lock: second run is a no-op ---
 mkdir -p "$T/state/flag.lock.d"; rm -f "$T/flag"
 run flag on
@@ -99,7 +125,8 @@ D="$T/state/ip.detail"
 run ip on || fail "ip on should succeed"
 [ -f "$D" ] || fail "on must write the detail file"
 grep -Eq '^[0-9]+ 203\.0\.113\.7 q$' "$D" || fail "detail not first line / not sanitised ($(cat "$D"))"
-[ -f "$D.out" ] || [ -f "$D.tmp" ] && fail "detail temp files left behind"
+left=$(find "$T/state" \( -name '*.out' -o -name '*.out.*' -o -name '*.tmp' -o -name '*.tmp.*' \) -print)
+[ -z "$left" ] || fail "detail temp files left behind: $left"
 rm -f "$D"; run ip detail; [ $? -eq 0 ] || fail "detail action must exit 0"
 grep -Eq '^[0-9]+ 203\.0\.113\.7 q$' "$D" || fail "detail action did not refresh the file"
 run ip off || fail "ip off should succeed"
@@ -125,12 +152,50 @@ run failon on; [ -f "$T/state/failon.detail" ] && fail "failed on must not write
 run flag detail; [ $? -eq 0 ] || fail "detail without a detail field must exit 0"
 [ -f "$T/state/flag.detail" ] && fail "entry without detail must not get a detail file"
 
-# --- missing and broken file ---
+# --- loose permissions are refused; 600 and 644 are allowed ---
+# A status read must not clobber the last on/off result. An on/off attempt
+# must record the refusal and must not run the command.
+run flag on || fail "flag on before the mode checks"
+chmod 660 "$T/toggles.json"
+rm -f "$T/flag"
+run flag status >/dev/null 2>&1; [ $? -eq 2 ] || fail "group-writable file must reject status"
+grep -q '"ok":true' "$T/state/flag.json" || fail "status must not clobber the last result on a loose file"
+run flag on >/dev/null 2>&1; [ $? -eq 2 ] || fail "group-writable file must reject on"
+[ -f "$T/flag" ] && fail "on command ran from a group-writable toggles.json"
+grep -q '"ok":false' "$T/state/flag.json" || fail "loose mode must record a failed result"
+grep -q 'writable' "$T/state/flag.json" || fail "loose mode reason missing ($(cat "$T/state/flag.json"))"
+chmod 606 "$T/toggles.json"
+rm -f "$T/state/flag.json"
+run flag on >/dev/null 2>&1; [ $? -eq 2 ] || fail "world-writable file must reject on"
+grep -q 'writable' "$T/state/flag.json" || fail "world-writable reason missing"
+chmod 640 "$T/toggles.json"
+run flag status >/dev/null 2>&1; st=$?
+[ "$st" -eq 0 ] || [ "$st" -eq 1 ] || fail "group-readable mode 640 must be allowed (rc $st)"
+chmod 600 "$T/toggles.json"
+rm -f "$T/flag"
+run flag on || fail "mode 600 must be allowed"
+[ -f "$T/flag" ] || fail "mode 600 did not run the command"
+chmod 644 "$T/toggles.json"
+run flag off || fail "mode 644 must be allowed"
+
+# --- missing and broken file still record a result for a valid id ---
 mv "$T/toggles.json" "$T/keep.json"
+rm -f "$T/state/flag.json"
 run flag on 2>/dev/null; [ $? -eq 2 ] || fail "missing file must fail"
+grep -q '"ok":false' "$T/state/flag.json" || fail "missing file must record a failed result"
+grep -q 'no ' "$T/state/flag.json" || fail "missing file reason not recorded ($(cat "$T/state/flag.json"))"
 echo '{"toggles":[{"id":"flag",' > "$T/toggles.json"
 run flag on 2>/dev/null; [ $? -eq 2 ] || fail "broken JSON must fail"
+grep -q 'unreadable' "$T/state/flag.json" || fail "broken JSON must record a failed result ($(cat "$T/state/flag.json"))"
 run flag status 2>/dev/null; [ $? -eq 2 ] || fail "broken JSON status must fail"
+# status must not replace the on/off failure with a new result
+grep -q 'unreadable' "$T/state/flag.json" || fail "status on a broken file clobbered the result"
+
+# static: get_toggles caps each status and the whole call
+rpc=src/rpc/mudimodem
+grep -q 'TOGGLE_STATUS_SECS = 2' "$rpc" || fail "per-status cap must be 2s"
+grep -q 'TOGGLE_STATUS_BUDGET = 8' "$rpc" || fail "get_toggles must have an overall status budget"
+grep -q 'MUDIMODEM_TOGGLE_STATUS_TIMEOUT=' "$rpc" || fail "get_toggles must pass the status cap to the helper"
 
 rm -rf "$T"
 echo "toggle OK"
