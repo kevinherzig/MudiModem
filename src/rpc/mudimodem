@@ -1703,7 +1703,9 @@ function M.set_lcd(args)
   end
 
   -- Nudge a running renderer to re-read uci (brightness/timeout live).
-  os.execute("pkill -HUP -f /usr/bin/mudi.py >/dev/null 2>&1")
+  -- GL's BusyBox has pgrep and kill but no pkill. "mudi[.]py" matches the
+  -- renderer's command line but not this shell's own (it contains "[.]").
+  os.execute("for p in $(pgrep -f '/usr/bin/mudi[.]py'); do kill -HUP $p; done >/dev/null 2>&1")
 
   if type(args.enabled) == "boolean" then
     uci_set_main("start_on_boot", args.enabled and 1 or 0)
