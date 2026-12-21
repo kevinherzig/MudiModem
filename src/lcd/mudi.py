@@ -19,6 +19,11 @@ Run on the Mudi:  python3 mudi.py [seconds]   (no arg = until STOCK UI tapped)
 Preview a frame:  python3 mudi.py --mock [signal|wifi|system|eth|settings] [hero|arc]
 """
 import sys, os, time, json, subprocess, threading, signal, re, socket, textwrap
+if __name__ == "__main__":
+    # set_lcd sends SIGHUP on every LCD tab change. Until run() installs its
+    # handler the default action would end the process (seen on the box with a
+    # SIGHUP 0.2 s after start, during the imports). run() re-reads the settings.
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
@@ -1161,13 +1166,14 @@ class App:
 
     def run(self, pages, start=0, duration=None):
         self.pages = pages
+        self._reload_req = threading.Event()
+        signal.signal(signal.SIGHUP, lambda *_: self._reload_req.set())    # web settings reload
+        self.settings.load()                              # catch changes made while starting up
         self._take_panel()                                # freeze gl_screen, take panel
         self._set_brightness(self._brightness())          # apply configured brightness
         for s in (signal.SIGINT, signal.SIGTERM):
             signal.signal(s, lambda *_: self.stop.set())
         signal.signal(signal.SIGUSR1, lambda *_: self._toggle_req.set())   # long-press toggle
-        self._reload_req = threading.Event()
-        signal.signal(signal.SIGHUP, lambda *_: self._reload_req.set())    # web settings reload
         threading.Thread(target=self._touch, daemon=True).start()
         self.show(start)
         th = self.theme; prev_anim = False; first = True; t0 = time.monotonic()
