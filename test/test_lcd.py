@@ -6,8 +6,11 @@ import contextlib
 import io
 import os
 import re
+import signal
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -774,6 +777,129 @@ class TestLcdPages(unittest.TestCase):
         pages = mudi.lcd_pages(mudi.MockApp())
         self.assertEqual(len(pages), 1, "front panel should mount exactly one page")
         self.assertIsInstance(pages[0], mudi.SignalPage, "the sole page is the cellular status page")
+
+
+_RUN_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGUSR1, signal.SIGHUP)
+
+
+def _drive_run(app, secs):
+    """Run the real run() loop off-device: no framebuffer, no uci, no gl_screen.
+    run() installs process-wide signal handlers, so put the test runner's back."""
+    saved = {s: signal.getsignal(s) for s in _RUN_SIGNALS}
+    mudi.open = lambda *a, **k: io.BytesIO()
+    real_run = mudi.subprocess.run
+    mudi.subprocess.run = lambda *a, **k: None
+    try:
+        app.run([], duration=secs)
+    finally:
+        del mudi.open
+        mudi.subprocess.run = real_run
+        for s, h in saved.items():
+            signal.signal(s, h)
+
+
+class TestStartupHup(unittest.TestCase):
+    """set_lcd sends SIGHUP on every LCD tab change. A renderer that is still
+    starting must survive it and must not miss the change."""
+
+    def test_hup_handler_is_in_place_before_the_panel_is_taken(self):
+        app = mudi.MockApp()
+        seen = []
+        app._take_panel = lambda: seen.append(signal.getsignal(signal.SIGHUP))
+        for name in ("_set_brightness", "_touch", "show"):
+            setattr(app, name, lambda *a, **k: None)
+        app.blanked = True                       # no pages to draw: keep the loop idle
+        _drive_run(app, 0.1)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(callable(seen[0]), "SIGHUP must have run()'s handler before _take_panel")
+
+    def test_settings_are_reread_after_the_handler_is_installed(self):
+        app = mudi.MockApp()
+        order = []
+        real_load = app.settings.load
+        def load():
+            order.append(("load", callable(signal.getsignal(signal.SIGHUP))))
+            real_load()
+        app.settings.load = load
+        app._take_panel = lambda: order.append(("panel", None))
+        for name in ("_set_brightness", "_touch", "show"):
+            setattr(app, name, lambda *a, **k: None)
+        app.blanked = True                       # no pages to draw: keep the loop idle
+        _drive_run(app, 0.1)
+        self.assertEqual(order[:2], [("load", True), ("panel", None)])
+
+    def test_main_ignores_hup_before_the_slow_imports(self):
+        src = open(mudi.__file__, encoding="utf-8").read()
+        head = src[:src.index("import numpy as np")]
+        guard = head[head.index('if __name__ == "__main__":'):]
+        self.assertIn("signal.signal(signal.SIGHUP, signal.SIG_IGN)", guard)
+
+    def test_importing_the_module_leaves_hup_alone(self):
+        # The guard only applies when mudi.py runs as the service, not on import.
+        out = subprocess.run(
+            [sys.executable, "-c",
+             "import signal, sys; sys.path.insert(0, %r); import mudi; "
+             "print(signal.getsignal(signal.SIGHUP) is signal.SIG_DFL)"
+             % os.path.dirname(mudi.__file__)],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.stdout.strip().splitlines()[-1:], ["True"], out.stderr)
+
+
+class TestIdleWait(unittest.TestCase):
+    """Blanked / paused must not spin: a wake that lands while nothing is drawn
+    has to be consumed, or every later wait returns at once (forum topic 70147)."""
+
+    def test_idle_wait_consumes_a_pending_wake(self):
+        app = mudi.MockApp()
+        app.wake.set()
+        app._idle_wait(0.3)
+        self.assertFalse(app.wake.is_set())
+
+    def test_second_idle_wait_really_sleeps(self):
+        app = mudi.MockApp()
+        app.invalidate()                         # e.g. a data push while blanked
+        app._idle_wait(0.3)
+        t = time.monotonic(); app._idle_wait(0.3)
+        self.assertGreaterEqual(time.monotonic() - t, 0.25)
+
+    def test_idle_wait_returns_early_on_a_real_wake(self):
+        app = mudi.MockApp()
+        threading.Timer(0.05, app.wake.set).start()
+        t = time.monotonic(); app._idle_wait(2.0)
+        self.assertLess(time.monotonic() - t, 1.0)
+
+    def _spin_count(self, flag, secs=1.0):
+        """Drive the real run() loop with the panel blanked or paused and one
+        pending wake, and count how often it waits. No framebuffer, no
+        gl_screen, no touch thread: those are patched out."""
+        class CountingEvent(threading.Event):
+            calls = 0
+            def wait(self, timeout=None):
+                CountingEvent.calls += 1
+                return super().wait(timeout)
+        app = mudi.MockApp()
+        app.wake = CountingEvent()
+        for name in ("_take_panel", "_set_brightness", "_touch", "show"):
+            setattr(app, name, lambda *a, **k: None)
+        setattr(app, flag, True)
+        app.wake.set()                           # a data push that landed while idle
+        _drive_run(app, secs)
+        return CountingEvent.calls
+
+    def test_blanked_loop_does_not_spin(self):
+        # 0.3 s waits for 1 s is about 4 calls; the old loop made millions
+        self.assertLess(self._spin_count("blanked"), 20)
+
+    def test_paused_loop_does_not_spin(self):
+        self.assertLess(self._spin_count("paused"), 20)
+
+    def test_run_loop_uses_it_for_both_idle_branches(self):
+        src = open(mudi.__file__, encoding="utf-8").read()
+        loop = src[src.index("while not self.stop.is_set():"):src.index('print("gl_screen restored")')]
+        for flag, timeout in (("paused", "0.2"), ("blanked", "0.3")):
+            branch = loop[loop.index("if self.%s:" % flag):][:200]
+            self.assertIn("self._idle_wait(%s); first = True" % timeout, branch)
+            self.assertNotIn("self.wake.wait(%s)" % timeout, branch)
 
 
 if __name__ == "__main__":

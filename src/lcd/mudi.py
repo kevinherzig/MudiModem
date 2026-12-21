@@ -19,6 +19,11 @@ Run on the Mudi:  python3 mudi.py [seconds]   (no arg = until STOCK UI tapped)
 Preview a frame:  python3 mudi.py --mock [signal|wifi|system|eth|settings] [hero|arc]
 """
 import sys, os, time, json, subprocess, threading, signal, re, socket, textwrap
+if __name__ == "__main__":
+    # set_lcd sends SIGHUP on every LCD tab change. Until run() installs its
+    # handler the default action would end the process (seen on the box with a
+    # SIGHUP 0.2 s after start, during the imports). run() re-reads the settings.
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
@@ -900,6 +905,17 @@ class App:
 
     def invalidate(self): self.wake.set()
 
+    def _idle_wait(self, timeout):
+        """Sleep while nothing is drawn (panel blanked, or handed to gl_screen).
+
+        Only the draw branch of run() clears `wake`. A data push or any other
+        invalidate() that lands while we sit here would otherwise stay set, every
+        later wait would return at once and the loop would spin a full core.
+        Consume it here; run() sets `first` after this so the panel is redrawn
+        as soon as it comes back, even if the wake from _unblank() was the one
+        consumed."""
+        if self.wake.wait(timeout): self.wake.clear()
+
     # ---- modal overlay ----
     def open_modal(self, m): self.modal = m; self.wake.set()
     def close_modal(self): self.modal = None; self.wake.set()
@@ -1150,13 +1166,14 @@ class App:
 
     def run(self, pages, start=0, duration=None):
         self.pages = pages
+        self._reload_req = threading.Event()
+        signal.signal(signal.SIGHUP, lambda *_: self._reload_req.set())    # web settings reload
+        self.settings.load()                              # catch changes made while starting up
         self._take_panel()                                # freeze gl_screen, take panel
         self._set_brightness(self._brightness())          # apply configured brightness
         for s in (signal.SIGINT, signal.SIGTERM):
             signal.signal(s, lambda *_: self.stop.set())
         signal.signal(signal.SIGUSR1, lambda *_: self._toggle_req.set())   # long-press toggle
-        self._reload_req = threading.Event()
-        signal.signal(signal.SIGHUP, lambda *_: self._reload_req.set())    # web settings reload
         threading.Thread(target=self._touch, daemon=True).start()
         self.show(start)
         th = self.theme; prev_anim = False; first = True; t0 = time.monotonic()
@@ -1168,11 +1185,11 @@ class App:
                     if self._reload_req.is_set():
                         self._reload_req.clear(); self._reload_settings(); first = True
                     if self.paused:                        # gl_screen owns the panel; sit idle
-                        self.wake.wait(0.2)
+                        self._idle_wait(0.2); first = True
                         if duration and time.monotonic()-t0 > duration: break
                         continue
                     if self.blanked:                       # backlight off; wait for a touch to wake
-                        self.wake.wait(0.3)
+                        self._idle_wait(0.3); first = True
                         if duration and time.monotonic()-t0 > duration: break
                         continue
                     if self._idle_expired():               # idle-blank

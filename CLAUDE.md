@@ -671,6 +671,7 @@ MudiModem/
 ├── test/backend-battery-history.test.lua
 ├── test/test_collectd.py        ← collectd broadcast socket + latest.json test
 ├── test/test_lcd.py             ← LCD renderer / get_lcd / set_lcd test
+├── test/lcd-hup.test.sh         ← set_lcd reaches the renderer with pgrep + kill (BusyBox has no pkill)
 ├── build/                       ← generated, gitignored
 ├── docs/
 │   └── Quectel_RG50xQ&RM5xxQ_..._V1.1.1_Preliminary_20201009.pdf  ← ⚠️ 5-SERIES; box is 6-series
@@ -978,3 +979,27 @@ MudiModem/
   when it is empty. The helper refuses a group- or world-writable toggles file.
   Tests: `test/toggle.test.sh`, `test/uninstall-toggles.test.sh`,
   `test/toggles-chunk.test.js`. Not confirmed on hardware.
+- ✅ **LCD: idle loop no longer spins, and LCD tab changes reach the renderer (1.9.1, #22).**
+  Two bugs reported on the GL forum against 1.9.0. (a) With the panel blanked or handed to
+  gl_screen, `run()` waited on `self.wake` without clearing it. Once any wake had fired, every
+  `wait()` returned at once and the loop used a full core (23-27 % CPU on a GL-E5800, 2.8 to
+  2.9 million `wait()` calls per second in the test). `_idle_wait()` now clears the event after
+  a wake, and both idle branches set `first` so the next frame is drawn in full. (b) `set_lcd`
+  signalled the renderer with `pkill -HUP`, and GL's BusyBox has no `pkill`, so brightness and
+  timeout changes from the LCD tab were written to uci but not applied until a restart. It now
+  uses `pgrep` + `kill`; the pattern `mudi[.]py` does not match the shell that runs it.
+  (c) Follow-up of (b): now that the SIGHUP arrives, it must not end a renderer that is still
+  starting (default action until `run()` installs its handler, a window of under a second
+  with a warm cache). `mudi.py` ignores SIGHUP from the top when run as `__main__`, and `run()` installs
+  the handler and re-reads the settings before it takes the panel, so a change made during
+  startup is not lost.
+  Tests: `TestIdleWait` and `TestStartupHup` in `test/test_lcd.py` (both drive the real `run()`;
+  the spin tests count `wait()` calls), `test/lcd-hup.test.sh` (verify.sh step 0; the same
+  script also passes when copied to the box and run under BusyBox).
+  Confirmed on hardware (GL-E5800, firmware 4.10.4): 0 % CPU with the panel blanked or handed
+  to gl_screen, blanking and wake-on-tap unchanged, brightness changes apply at once. With
+  1.9.0's mudi.py one SIGHUP 0.2 or 0.5 s after `mudi start` ended the renderer and procd
+  started a new one about 5 s later; with the fix the same process kept running, and a
+  brightness change made during startup was applied.
+  ⚠️ install.sh and the self-update do not restart a running renderer: an enabled LCD keeps the
+  old code until it is switched off and on in the LCD tab, or the box reboots.
