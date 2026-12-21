@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -774,6 +775,70 @@ class TestLcdPages(unittest.TestCase):
         pages = mudi.lcd_pages(mudi.MockApp())
         self.assertEqual(len(pages), 1, "front panel should mount exactly one page")
         self.assertIsInstance(pages[0], mudi.SignalPage, "the sole page is the cellular status page")
+
+
+class TestIdleWait(unittest.TestCase):
+    """Blanked / paused must not spin: a wake that lands while nothing is drawn
+    has to be consumed, or every later wait returns at once (forum topic 70147)."""
+
+    def test_idle_wait_consumes_a_pending_wake(self):
+        app = mudi.MockApp()
+        app.wake.set()
+        app._idle_wait(0.3)
+        self.assertFalse(app.wake.is_set())
+
+    def test_second_idle_wait_really_sleeps(self):
+        app = mudi.MockApp()
+        app.invalidate()                         # e.g. a data push while blanked
+        app._idle_wait(0.3)
+        t = time.monotonic(); app._idle_wait(0.3)
+        self.assertGreaterEqual(time.monotonic() - t, 0.25)
+
+    def test_idle_wait_returns_early_on_a_real_wake(self):
+        app = mudi.MockApp()
+        threading.Timer(0.05, app.wake.set).start()
+        t = time.monotonic(); app._idle_wait(2.0)
+        self.assertLess(time.monotonic() - t, 1.0)
+
+    def _spin_count(self, flag, secs=1.0):
+        """Drive the real run() loop with the panel blanked or paused and one
+        pending wake, and count how often it waits. No framebuffer, no
+        gl_screen, no touch thread: those are patched out."""
+        class CountingEvent(threading.Event):
+            calls = 0
+            def wait(self, timeout=None):
+                CountingEvent.calls += 1
+                return super().wait(timeout)
+        app = mudi.MockApp()
+        app.wake = CountingEvent()
+        for name in ("_take_panel", "_set_brightness", "_touch", "show"):
+            setattr(app, name, lambda *a, **k: None)
+        setattr(app, flag, True)
+        app.wake.set()                           # a data push that landed while idle
+        mudi.open = lambda *a, **k: io.BytesIO()
+        real_run = mudi.subprocess.run
+        mudi.subprocess.run = lambda *a, **k: None
+        try:
+            app.run([], duration=secs)
+        finally:
+            del mudi.open
+            mudi.subprocess.run = real_run
+        return CountingEvent.calls
+
+    def test_blanked_loop_does_not_spin(self):
+        # 0.3 s waits for 1 s is about 4 calls; the old loop made tens of thousands
+        self.assertLess(self._spin_count("blanked"), 20)
+
+    def test_paused_loop_does_not_spin(self):
+        self.assertLess(self._spin_count("paused"), 20)
+
+    def test_run_loop_uses_it_for_both_idle_branches(self):
+        src = open(mudi.__file__, encoding="utf-8").read()
+        loop = src[src.index("while not self.stop.is_set():"):src.index('print("gl_screen restored")')]
+        for flag, timeout in (("paused", "0.2"), ("blanked", "0.3")):
+            branch = loop[loop.index("if self.%s:" % flag):][:200]
+            self.assertIn("self._idle_wait(%s); first = True" % timeout, branch)
+            self.assertNotIn("self.wake.wait(%s)" % timeout, branch)
 
 
 if __name__ == "__main__":

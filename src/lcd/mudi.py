@@ -900,6 +900,17 @@ class App:
 
     def invalidate(self): self.wake.set()
 
+    def _idle_wait(self, timeout):
+        """Sleep while nothing is drawn (panel blanked, or handed to gl_screen).
+
+        Only the draw branch of run() clears `wake`. A data push or any other
+        invalidate() that lands while we sit here would otherwise stay set, every
+        later wait would return at once and the loop would spin a full core.
+        Consume it here; run() sets `first` after this so the panel is redrawn
+        as soon as it comes back, even if the wake from _unblank() was the one
+        consumed."""
+        if self.wake.wait(timeout): self.wake.clear()
+
     # ---- modal overlay ----
     def open_modal(self, m): self.modal = m; self.wake.set()
     def close_modal(self): self.modal = None; self.wake.set()
@@ -1168,11 +1179,11 @@ class App:
                     if self._reload_req.is_set():
                         self._reload_req.clear(); self._reload_settings(); first = True
                     if self.paused:                        # gl_screen owns the panel; sit idle
-                        self.wake.wait(0.2)
+                        self._idle_wait(0.2); first = True
                         if duration and time.monotonic()-t0 > duration: break
                         continue
                     if self.blanked:                       # backlight off; wait for a touch to wake
-                        self.wake.wait(0.3)
+                        self._idle_wait(0.3); first = True
                         if duration and time.monotonic()-t0 > duration: break
                         continue
                     if self._idle_expired():               # idle-blank
