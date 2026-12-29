@@ -1646,7 +1646,10 @@ local function shell_ok(cmd)
 end
 
 local function lcd_running()
-  return shell_ok("pgrep -f /usr/bin/mudi.py >/dev/null 2>&1")
+  -- "mudi[.]py" matches the renderer's command line but not this shell's own
+  -- (sh -c "pgrep -f '/usr/bin/mudi[.]py' ..."), which BusyBox pgrep -f
+  -- otherwise self-matches and reports running=true even when stopped.
+  return shell_ok("pgrep -f '/usr/bin/mudi[.]py' >/dev/null 2>&1")
 end
 
 local function lcd_enabled()
@@ -1655,7 +1658,7 @@ local function lcd_enabled()
   return shell_ok("ls /etc/rc.d/S*mudi >/dev/null 2>&1")
 end
 
-local function snapshot_lcd()
+local function snapshot_lcd(err_msg)
   local out = { available = false, enabled = false, running = false,
                 brightness = 90, screen_timeout = 600, default_page = 0,
                 error = nil }
@@ -1669,14 +1672,30 @@ local function snapshot_lcd()
   out.brightness = tonumber(uci_get("mudi.main.brightness")) or 90
   out.screen_timeout = tonumber(uci_get("mudi.main.screen_timeout")) or 600
   out.default_page = tonumber(uci_get("mudi.main.default_page")) or 0
+  if err_msg then out.error = err_msg end
   return out
 end
 
 local function uci_set_main(key, val)
   -- ensure the section exists, set the option, commit. val is a validated
   -- integer, so string-building it is shell-safe.
-  os.execute("uci -q get mudi.main >/dev/null 2>&1 || uci set mudi.main=settings")
-  os.execute("uci set mudi.main." .. key .. "='" .. tostring(val) .. "'; uci commit mudi")
+  local ok1 = shell_ok("uci -q get mudi.main >/dev/null 2>&1 || uci set mudi.main=settings")
+  local ok2 = shell_ok("uci set mudi.main." .. key .. "='" .. tostring(val) .. "' && uci commit mudi")
+  return ok1 and ok2
+end
+
+local function wait_lcd_running(expected)
+  -- procd start/stop is asynchronous; give the renderer a short bounded window
+  -- (~2 s) to reach the expected state before returning the snapshot.
+  for _ = 1, 10 do
+    if lcd_running() == expected then return true end
+    if type(ngx) == "table" and type(ngx.sleep) == "function" then
+      ngx.sleep(0.2)
+    else
+      os.execute("sleep 0.2")
+    end
+  end
+  return lcd_running() == expected
 end
 
 function M.get_lcd(args)
@@ -1689,17 +1708,18 @@ function M.set_lcd(args)
     return snapshot_lcd()
   end
 
+  local err = nil
   local b = tonumber(args.brightness)
   if b and b == math.floor(b) and b >= 20 and b <= 120 then
-    uci_set_main("brightness", b)
+    if not uci_set_main("brightness", b) then err = err or "failed to save brightness" end
   end
   local st = tonumber(args.screen_timeout)
   if st and LCD_TIMEOUTS[st] then
-    uci_set_main("screen_timeout", st)
+    if not uci_set_main("screen_timeout", st) then err = err or "failed to save screen_timeout" end
   end
   local dp = tonumber(args.default_page)
   if dp and dp == math.floor(dp) and dp >= 0 and dp <= 3 then
-    uci_set_main("default_page", dp)
+    if not uci_set_main("default_page", dp) then err = err or "failed to save default_page" end
   end
 
   -- Nudge a running renderer to re-read uci (brightness/timeout live).
@@ -1708,17 +1728,28 @@ function M.set_lcd(args)
   os.execute("for p in $(pgrep -f '/usr/bin/mudi[.]py'); do kill -HUP $p; done >/dev/null 2>&1")
 
   if type(args.enabled) == "boolean" then
-    uci_set_main("start_on_boot", args.enabled and 1 or 0)
-    if args.enabled then
-      os.execute("/etc/init.d/mudi enable 2>/dev/null; /etc/init.d/mudi-watch enable 2>/dev/null")
-      os.execute("/etc/init.d/mudi-watch start 2>/dev/null; /etc/init.d/mudi start 2>/dev/null")
-    else
-      os.execute("/etc/init.d/mudi stop 2>/dev/null; /etc/init.d/mudi-watch stop 2>/dev/null")
-      os.execute("/etc/init.d/mudi disable 2>/dev/null; /etc/init.d/mudi-watch disable 2>/dev/null")
+    if not uci_set_main("start_on_boot", args.enabled and 1 or 0) then
+      err = err or "failed to save start_on_boot"
     end
+    if args.enabled then
+      if not shell_ok("/etc/init.d/mudi enable 2>/dev/null && /etc/init.d/mudi-watch enable 2>/dev/null") then
+        err = err or "failed to enable LCD service"
+      end
+      if not shell_ok("/etc/init.d/mudi-watch start 2>/dev/null && /etc/init.d/mudi start 2>/dev/null") then
+        err = err or "failed to start LCD service"
+      end
+    else
+      if not shell_ok("/etc/init.d/mudi stop 2>/dev/null && /etc/init.d/mudi-watch stop 2>/dev/null") then
+        err = err or "failed to stop LCD service"
+      end
+      if not shell_ok("/etc/init.d/mudi disable 2>/dev/null && /etc/init.d/mudi-watch disable 2>/dev/null") then
+        err = err or "failed to disable LCD service"
+      end
+    end
+    wait_lcd_running(args.enabled)
   end
 
-  return snapshot_lcd()
+  return snapshot_lcd(err)
 end
 
 -- ---- History eMMC backup (Config tab) ------------------------------------
