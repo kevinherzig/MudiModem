@@ -139,6 +139,14 @@ module.exports = {
       lcdBusy: false,
       lcdErr: "",
       lcdBrightnessDraft: 90,
+      lcdBrightnessDirty: false,
+      lcdPollTimer: null,
+      lcdPollTarget: null,
+      lcdPollAttempts: 0,
+      lcdPollSeq: 0,
+      lcdSetSeq: 0,
+      lcdFetchSeq: 0,
+      lcdStateRev: 0,
       // History eMMC backup (get/set_history_persist) — off by default
       histPersist: null,
       histPersistBusy: false,
@@ -409,6 +417,7 @@ module.exports = {
     if (this.updatePollTimer) clearTimeout(this.updatePollTimer);
     if (this.verRefreshTimer) clearTimeout(this.verRefreshTimer);
     if (this.togglePollTimer) clearTimeout(this.togglePollTimer);
+    if (this.lcdPollTimer) clearTimeout(this.lcdPollTimer);
     this.pollStopped = true;
   },
 
@@ -824,37 +833,109 @@ module.exports = {
         window.location.reload();
       }
     },
+    clearLcdPoll() {
+      if (this.lcdPollTimer) { clearTimeout(this.lcdPollTimer); this.lcdPollTimer = null; }
+      this.lcdPollTarget = null;
+      this.lcdPollAttempts = 0;
+      this.lcdPollSeq++;
+    },
+    syncLcdSnapshot(r, forceBrightness) {
+      if (!r || typeof r.available !== "boolean") return;
+      this.lcdStateRev++;
+      var wasNull = !this.lcd;
+      this.lcd = r;
+      if (typeof r.brightness === "number" && (forceBrightness || wasNull || !this.lcdBrightnessDirty)) {
+        this.lcdBrightnessDraft = r.brightness;
+        if (forceBrightness) this.lcdBrightnessDirty = false;
+      }
+      if (this.lcdPollTarget !== null && r.running === this.lcdPollTarget) {
+        this.clearLcdPoll();
+      }
+    },
     fetchLcd() {
       var self = this;
       if (typeof window === "undefined" || !window.$rpcRequest) return Promise.resolve();
+      if (this.lcdBusy) return Promise.resolve();
+      var fetchSeq = ++this.lcdFetchSeq;
+      var revAtStart = this.lcdStateRev;
+      var setSeqAtStart = this.lcdSetSeq;
       return window.$rpcRequest("call", ["sid", "mudimodem", "get_lcd", {}], { timeout: 8000 })
         .then(function (r) {
-          self.lcd = r || null;
-          if (r && typeof r.brightness === "number") self.lcdBrightnessDraft = r.brightness;
+          // Drop stale read if any newer read, set_lcd, or converged poll updated state.
+          if (fetchSeq !== self.lcdFetchSeq || setSeqAtStart !== self.lcdSetSeq ||
+              revAtStart !== self.lcdStateRev || self.lcdBusy) return;
+          if (r && typeof r.available === "boolean") self.syncLcdSnapshot(r, false);
+          else self.lcd = r || null;
           self.lcdErr = (r && r.error) || "";
         })
         .catch(function (e) {
+          if (fetchSeq !== self.lcdFetchSeq || setSeqAtStart !== self.lcdSetSeq ||
+              revAtStart !== self.lcdStateRev || self.lcdBusy) return;
           self.lcdErr = (e && (e.message || e.type)) || "request failed";
         });
     },
     applyLcd(patch) {
       var self = this;
       if (this.lcdBusy || typeof window === "undefined" || !window.$rpcRequest) return;
+      var p = patch || {};
+      var setSeq = ++this.lcdSetSeq;
+      var wantRunning = (typeof p.enabled === "boolean") ? p.enabled : null;
+      var isBrightness = (typeof p.brightness === "number");
+      if (wantRunning !== null) this.clearLcdPoll();
       this.lcdBusy = true;
       this.lcdErr = "";
-      return window.$rpcRequest("call", ["sid", "mudimodem", "set_lcd", patch || {}], { timeout: 15000 })
+      return window.$rpcRequest("call", ["sid", "mudimodem", "set_lcd", p], { timeout: 15000 })
         .then(function (r) {
           self.lcdBusy = false;
+          if (setSeq !== self.lcdSetSeq) return;
           if (r && typeof r.available === "boolean") {
-            self.lcd = r;
-            if (typeof r.brightness === "number") self.lcdBrightnessDraft = r.brightness;
+            self.syncLcdSnapshot(r, isBrightness);
           }
           self.lcdErr = (r && r.error) || "";
+          if (wantRunning !== null) {
+            if (r && r.available !== false && !r.error && r.running !== wantRunning) {
+              self.lcdPollTarget = wantRunning;
+              self.lcdPollAttempts = 0;
+              self.pollLcdStatus(++self.lcdPollSeq);
+            } else {
+              self.clearLcdPoll();
+            }
+          }
         })
         .catch(function (e) {
           self.lcdBusy = false;
+          if (setSeq !== self.lcdSetSeq) return;
+          if (wantRunning !== null) self.clearLcdPoll();
           self.lcdErr = (e && (e.message || e.type)) || "request failed";
         });
+    },
+    pollLcdStatus(pollSeq) {
+      var self = this;
+      if (this.lcdPollTimer) clearTimeout(this.lcdPollTimer);
+      this.lcdPollTimer = setTimeout(function () {
+        self.lcdPollTimer = null;
+        if (self.pollStopped || pollSeq !== self.lcdPollSeq || self.lcdPollTarget === null) return;
+        if (self.lcdBusy) {
+          if (self.lcdPollAttempts < 10) self.pollLcdStatus(pollSeq);
+          return;
+        }
+        var setSeqAtStart = self.lcdSetSeq;
+        var revAtStart = self.lcdStateRev;
+        self.lcdPollAttempts++;
+        self.rpcSilent("get_lcd", {}, 8000).then(function (r) {
+          if (self.pollStopped || pollSeq !== self.lcdPollSeq || self.lcdPollTarget === null) return;
+          if (setSeqAtStart === self.lcdSetSeq && revAtStart === self.lcdStateRev &&
+              !self.lcdBusy && r && typeof r.available === "boolean") {
+            self.syncLcdSnapshot(r, false);
+            if (self.lcdPollTarget === null) return;     // converged inside syncLcdSnapshot
+          }
+          if (self.lcdPollAttempts < 10) {
+            self.pollLcdStatus(pollSeq);
+          } else {
+            self.clearLcdPoll();
+          }
+        });
+      }, 1000);
     },
     // History eMMC backup: live charts still read tmpfs; collectd periodically
     // appends new samples to /etc/mudimodem/history/ when this is on.
@@ -1270,7 +1351,10 @@ module.exports = {
                        disabled: !lc.enabled || !!self.lcdBusy },
               domProps: { value: self.lcdBrightnessDraft },
               on: {
-                input: function (e) { self.lcdBrightnessDraft = Number(e.target && e.target.value); },
+                input: function (e) {
+                  self.lcdBrightnessDraft = Number(e.target && e.target.value);
+                  self.lcdBrightnessDirty = true;
+                },
                 change: function () { self.applyLcd({ brightness: self.lcdBrightnessDraft }); }
               }
             })
@@ -1303,7 +1387,10 @@ module.exports = {
             }))
           ])
         ]));
-        kids.push(row("Status", lc.running ? "Running" : "Stopped"));
+        var stText = self.lcdPollTarget === true ? "Starting…"
+          : (self.lcdPollTarget === false ? "Stopping…"
+            : (lc.running ? "Running" : "Stopped"));
+        kids.push(row("Status", stText));
         kids.push(h("div", { staticClass: "mm-note", style: { fontWeight: "700", color: "#000" } },
           "Enabling takes over the front panel from GL's stock screen. Long-press the panel (~1.6s) to toggle back and forth. GL screen needs to be loaded from scratch, will take a couple of seconds to appear."));
         if (this.lcdErr) kids.push(h("div", { staticClass: "mm-note" }, this.lcdErr));
