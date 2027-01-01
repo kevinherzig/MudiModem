@@ -2183,11 +2183,14 @@ test('config tab: device_info retries on a later tab open after a first failure'
 // ---------------------------------------------------------------------------
 
 const LCD_OFF = { available: true, enabled: false, running: false,
-  brightness: 90, screen_timeout: 600, default_page: 0, error: null };
+  brightness: 90, screen_timeout: 600, default_page: 0,
+  stay_awake_charging: true, single_page: true, error: null };
 const LCD_ON = { available: true, enabled: true, running: true,
-  brightness: 80, screen_timeout: 300, default_page: 1, error: null };
+  brightness: 80, screen_timeout: 300, default_page: 1,
+  stay_awake_charging: true, single_page: true, error: null };
 const LCD_NA = { available: false, enabled: false, running: false,
-  brightness: 90, screen_timeout: 600, default_page: 0, error: "no front panel on this device" };
+  brightness: 90, screen_timeout: 600, default_page: 0,
+  stay_awake_charging: true, single_page: true, error: "no front panel on this device" };
 
 test('bands tab: Reset to default stages AUTO + all permitted bands and sends them', async () => {
   const calls = stubRpc([{ window: 60, applied: {} }]);
@@ -2349,7 +2352,12 @@ test('lcd tab: enabled renders controls + Running status', () => {
   assert.match(txt, /Show status on the front LCD/, 'enable label');
   assert.match(txt, /Brightness/, 'brightness row');
   assert.match(txt, /Screen timeout/, 'timeout row');
-  assert.match(txt, /Default page/, 'default page row');
+  assert.match(txt, /Stay awake while charging/, 'stay-awake toggle');
+  assert.match(txt, /overrides Screen timeout/, 'stay-awake overrides timeout');
+  const pageSelect = nodes.find((n) => n.tag === 'select' &&
+    walk(n).some((c) => c.tag === 'option' && textOf(c) === 'WiFi'));
+  assert.equal(pageSelect, undefined, 'default page selector hidden in single-page mode');
+  assert.match(txt, /only the Signal page/, 'single-page hint');
   assert.match(txt, /Running/, 'status Running');
   // knobs enabled when lc.enabled
   const num = nodes.find((n) => n.tag === 'input' && (n.data.attrs || {}).type === 'number');
@@ -2404,6 +2412,214 @@ test('opening the lcd tab fetches get_lcd', async () => {
     await Promise.resolve(); await Promise.resolve();
     const lcdCalls = calls.filter((x) => x.params[2] === 'get_lcd');
     assert.equal(lcdCalls.length, 1, 'get_lcd called on tab open');
+  } finally { unstubRpc(); }
+});
+
+test('applyLcd polls get_lcd until transitional Stopping/Starting state settles', async () => {
+  const origSetTimeout = global.setTimeout;
+  const origClearTimeout = global.clearTimeout;
+  const timers = [];
+  global.setTimeout = (fn) => { timers.push(fn); return timers.length; };
+  global.clearTimeout = () => {};
+  const calls = stubRpc([
+    Object.assign({}, LCD_OFF, { running: true }),        // transitional set_lcd(false) reply
+    Object.assign({}, LCD_ON, { running: false }),        // transitional set_lcd(true) reply
+  ]);
+  try {
+    const vm = makeVm(loadChunk(), LIVE);
+    vm.lcd = Object.assign({}, LCD_ON);
+    const silentReplies = [
+      Object.assign({}, LCD_OFF, { running: false }),
+      Object.assign({}, LCD_ON, { running: true }),
+    ];
+    vm.rpcSilent = async () => silentReplies.shift();
+
+    await vm.applyLcd({ enabled: false });
+    assert.equal(vm.lcdPollTarget, false);
+    assert.match(textOf(vm.renderLcd(h)), /Stopping/, 'shows Stopping… while transitional');
+    assert.equal(timers.length, 1, 'scheduled follow-up poll');
+    timers.shift()();
+    await Promise.resolve(); await Promise.resolve();
+    assert.equal(vm.lcdPollTarget, null, 'poll cleared once running settled');
+    assert.equal(vm.lcd.running, false);
+    assert.match(textOf(vm.renderLcd(h)), /Stopped/, 'status settled to Stopped');
+
+    await vm.applyLcd({ enabled: true });
+    assert.equal(vm.lcdPollTarget, true);
+    assert.match(textOf(vm.renderLcd(h)), /Starting/, 'shows Starting… while transitional');
+    assert.equal(timers.length, 1, 'scheduled follow-up poll');
+    timers.shift()();
+    await Promise.resolve(); await Promise.resolve();
+    assert.equal(vm.lcdPollTarget, null, 'poll cleared once running settled');
+    assert.equal(vm.lcd.running, true);
+    assert.match(textOf(vm.renderLcd(h)), /Running/, 'status settled to Running');
+    assert.equal(calls.length, 2);
+  } finally {
+    global.setTimeout = origSetTimeout;
+    global.clearTimeout = origClearTimeout;
+    unstubRpc();
+  }
+});
+
+test('fetchLcd ignores stale reply superseded by a newer applyLcd', async () => {
+  let resolveFetch;
+  const origWin = global.window;
+  global.window = {
+    $rpcRequest: (m, params) => {
+      if (params[2] === 'get_lcd') {
+        return new Promise((res) => { resolveFetch = res; });
+      }
+      return Promise.resolve(Object.assign({}, LCD_OFF));
+    },
+  };
+  try {
+    const vm = makeVm(loadChunk(), LIVE);
+    const pFetch = vm.fetchLcd();
+    await vm.applyLcd({ enabled: false });
+    assert.equal(vm.lcd.enabled, false);
+    resolveFetch(Object.assign({}, LCD_ON));
+    await pFetch;
+    assert.equal(vm.lcd.enabled, false, 'stale get_lcd must not clobber newer set_lcd');
+  } finally {
+    global.window = origWin;
+  }
+});
+
+test('reopening LCD tab or applying brightness preserves active startup poll and unsaved draft', async () => {
+  const origSetTimeout = global.setTimeout;
+  const origClearTimeout = global.clearTimeout;
+  const timers = [];
+  global.setTimeout = (fn) => { timers.push(fn); return timers.length; };
+  global.clearTimeout = () => {};
+  const calls = stubRpc([
+    Object.assign({}, LCD_ON, { running: false, brightness: 90 }),
+    Object.assign({}, LCD_ON, { running: false, brightness: 90 }),
+    Object.assign({}, LCD_ON, { running: false, brightness: 67 }),
+  ]);
+  try {
+    const vm = makeVm(loadChunk(), LIVE);
+    vm.lcd = Object.assign({}, LCD_OFF, { brightness: 90 });
+    const silentReplies = [
+      Object.assign({}, LCD_ON, { running: false, brightness: 90 }),
+      Object.assign({}, LCD_ON, { running: true, brightness: 67 }),
+    ];
+    vm.rpcSilent = async () => silentReplies.shift();
+
+    await vm.applyLcd({ enabled: true });
+    assert.equal(vm.lcdPollTarget, true);
+    assert.equal(timers.length, 1);
+
+    vm.lcdBrightnessDraft = 67;
+    vm.lcdBrightnessDirty = true;
+    timers.shift()();
+    await Promise.resolve(); await Promise.resolve();
+    assert.equal(vm.lcdBrightnessDraft, 67, 'poll must not overwrite unsaved brightness draft');
+    assert.equal(vm.lcdPollTarget, true, 'poll remains active while still Starting…');
+    assert.equal(timers.length, 1);
+
+    await vm.fetchLcd();
+    assert.equal(vm.lcdPollTarget, true, 'fetchLcd must preserve pending poll target');
+    assert.equal(vm.lcdBrightnessDraft, 67, 'fetchLcd must not overwrite unsaved draft');
+
+    await vm.applyLcd({ brightness: 67 });
+    assert.equal(vm.lcdPollTarget, true, 'unrelated write must preserve pending poll target');
+    assert.equal(vm.lcdBrightnessDirty, false, 'dirty flag cleared after brightness save');
+    assert.equal(vm.lcdBrightnessDraft, 67);
+
+    timers.shift()();
+    await Promise.resolve(); await Promise.resolve();
+    assert.equal(vm.lcdPollTarget, null, 'poll cleared once converged');
+    assert.equal(vm.lcd.running, true);
+    assert.equal(calls.length, 3);
+  } finally {
+    global.setTimeout = origSetTimeout;
+    global.clearTimeout = origClearTimeout;
+    unstubRpc();
+  }
+});
+
+test('reopening LCD tab while set_lcd is in flight does not discard set_lcd result', async () => {
+  let resolveSet;
+  const origWin = global.window;
+  global.window = {
+    $rpcRequest: (m, params) => {
+      if (params[2] === 'set_lcd') {
+        return new Promise((res) => { resolveSet = res; });
+      }
+      return Promise.resolve(Object.assign({}, LCD_ON));
+    },
+  };
+  try {
+    const vm = makeVm(loadChunk(), LIVE);
+    vm.lcd = Object.assign({}, LCD_ON);
+    const pSet = vm.applyLcd({ enabled: false });
+    await vm.fetchLcd();
+    assert.equal(vm.lcdBusy, true);
+    resolveSet(Object.assign({}, LCD_OFF));
+    await pSet;
+    assert.equal(vm.lcdBusy, false);
+    assert.equal(vm.lcd.enabled, false, 'in-flight set_lcd result must not be discarded by fetchLcd');
+    assert.equal(vm.lcd.running, false);
+  } finally {
+    global.window = origWin;
+  }
+});
+
+test('delayed fetchLcd cannot overwrite a converged startup poll', async () => {
+  const origSetTimeout = global.setTimeout;
+  const origClearTimeout = global.clearTimeout;
+  const origWin = global.window;
+  const timers = [];
+  let resolveFetch;
+  global.setTimeout = (fn) => { timers.push(fn); return timers.length; };
+  global.clearTimeout = () => {};
+  global.window = {
+    $rpcRequest: (m, params) => {
+      if (params[2] === 'set_lcd') {
+        return Promise.resolve(Object.assign({}, LCD_ON, { running: false }));
+      }
+      return new Promise((res) => { resolveFetch = res; });
+    },
+  };
+  try {
+    const vm = makeVm(loadChunk(), LIVE);
+    vm.lcd = Object.assign({}, LCD_OFF);
+    vm.rpcSilent = async () => Object.assign({}, LCD_ON, { running: true });
+
+    await vm.applyLcd({ enabled: true });
+    assert.equal(vm.lcdPollTarget, true);
+
+    const pFetch = vm.fetchLcd();
+    timers.shift()();
+    await Promise.resolve(); await Promise.resolve();
+    assert.equal(vm.lcdPollTarget, null);
+    assert.equal(vm.lcd.running, true);
+
+    resolveFetch(Object.assign({}, LCD_ON, { running: false }));
+    await pFetch;
+    assert.equal(vm.lcd.running, true, 'delayed fetchLcd must not overwrite converged state');
+  } finally {
+    global.setTimeout = origSetTimeout;
+    global.clearTimeout = origClearTimeout;
+    global.window = origWin;
+  }
+});
+
+test('lcd tab: stay-awake toggle posts set_lcd and multi-page restores Default page', async () => {
+  const calls = stubRpc([Object.assign({}, LCD_ON, { stay_awake_charging: false })]);
+  try {
+    const vm = makeVm(loadChunk(), LIVE);
+    vm.lcd = Object.assign({}, LCD_ON);
+    await vm.applyLcd({ stay_awake_charging: false });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].params[2], 'set_lcd');
+    assert.deepEqual(calls[0].params[3], { stay_awake_charging: false });
+    assert.equal(vm.lcd.stay_awake_charging, false);
+
+    vm.lcd = Object.assign({}, LCD_ON, { single_page: false, default_page: 2 });
+    const txt = textOf(vm.renderLcd(h));
+    assert.match(txt, /Default page/, 'selector returns when more than one page is mounted');
+    assert.doesNotMatch(txt, /only the Signal page/, 'single-page hint hidden in multi-page mode');
   } finally { unstubRpc(); }
 });
 

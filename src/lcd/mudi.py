@@ -74,39 +74,73 @@ class DataSource:
     provides = (); cadence = 4.0; name = "source"
 
     def __init__(self):
-        self._subs = {}; self._last = {}; self._count = 0
-        self._lock = threading.Lock(); self._stop = threading.Event(); self._thread = None
+        self._subs = {}; self._last = {}; self._ver = {}; self._count = 0
+        self._lock = threading.Lock(); self._deliver = threading.Lock()
+        self._stop = None; self._thread = None
 
     def subscribe(self, key, cb):
+        stop_evt = None
         with self._lock:
             self._subs.setdefault(key, []).append(cb); self._count += 1
-            last = self._last.get(key, _MISS); start = self._count == 1
-        if last is not _MISS: cb(last)                 # replay current value to late joiner
-        if start: self._wake()                         # 0 -> 1: begin polling
+            last = self._last.get(key, _MISS); ver = self._ver.get(key, 0)
+            if self._count == 1:
+                stop_evt = threading.Event()
+                self._stop = stop_evt
+        if last is not _MISS:                          # replay current value unless superseded
+            with self._deliver:
+                with self._lock:
+                    fresh = (self._ver.get(key, 0) == ver and cb in self._subs.get(key, ()))
+                if fresh: cb(last)
+        if stop_evt is not None: self._wake(stop_evt)  # 0 -> 1: begin polling
 
     def unsubscribe(self, key, cb):
+        stop_evt = None
         with self._lock:
             lst = self._subs.get(key, [])
             if cb in lst: lst.remove(cb); self._count -= 1
-            sleep = self._count == 0
-        if sleep: self._stop.set()                     # 1 -> 0: stop polling
+            if self._count == 0 and self._stop is not None:
+                stop_evt = self._stop
+                self._stop = None
+        if stop_evt is not None: stop_evt.set()        # 1 -> 0: stop polling (never cleared)
 
     def _emit(self, key, value):
+        cur_stop = getattr(threading.current_thread(), "_ds_stop", None)
+        if cur_stop is not None and cur_stop.is_set():
+            return
+        with self._deliver:
+            with self._lock:
+                if cur_stop is not None and (cur_stop.is_set() or cur_stop is not self._stop):
+                    return
+                if self._last.get(key, _MISS) == value: return   # dedup: notify only on change
+                self._last[key] = value
+                self._ver[key] = self._ver.get(key, 0) + 1
+                cbs = list(self._subs.get(key, []))
+            for cb in cbs:
+                if cur_stop is not None and cur_stop.is_set(): return
+                cb(value)
+
+    def _wake(self, stop_evt=None):
+        if stop_evt is None:
+            stop_evt = threading.Event()
+            self._stop = stop_evt
+        # A bounce can retire this event before the starter thread reaches here.
+        # Starting anyway would leave a worker that exits immediately, and
+        # overwriting self._thread would hide the live successor.
+        if stop_evt.is_set():
+            return
+        t = threading.Thread(target=self._run, args=(stop_evt,), name=self.name, daemon=True)
+        t._ds_stop = stop_evt
         with self._lock:
-            if self._last.get(key, _MISS) == value: return   # dedup: notify only on change
-            self._last[key] = value; cbs = list(self._subs.get(key, []))
-        for cb in cbs: cb(value)
+            if self._stop is not stop_evt or stop_evt.is_set():
+                return
+            self._thread = t
+        t.start()
 
-    def _wake(self):
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._run, name=self.name, daemon=True)
-        self._thread.start()
-
-    def _run(self):
-        while not self._stop.is_set():
+    def _run(self, stop):
+        while not stop.is_set():
             try: self.poll()
             except Exception as e: self._emit(self.name + ".err", str(e)[:40])
-            if self._stop.wait(self.cadence): return
+            if stop.wait(self.cadence): return
 
     def poll(self): raise NotImplementedError
 
@@ -175,29 +209,34 @@ class CellularSource(DataSource):
         super().__init__()
         if sock: self.SOCK = sock
 
-    def _run(self):
+    def _run(self, stop):
         # Subscriber-gated socket reader (replaces the timer-poll). collectd is
         # the single modem reader now; we consume its push over a Unix socket and
-        # do zero ubus/AT work. Reconnects if collectd restarts. _stop is set the
-        # moment the last subscriber leaves (DataSource.unsubscribe), so a 1s recv
-        # timeout keeps teardown snappy.
-        while not self._stop.is_set():
+        # do zero ubus/AT work. Reconnects if collectd restarts. `stop` is a
+        # per-thread Event set when the last subscriber leaves (DataSource.unsubscribe)
+        # and never cleared, so a rapid unwire/wire bounce cannot strand an older
+        # thread or its socket. A 1s recv timeout keeps teardown snappy.
+        while not stop.is_set():
+            s = None
             try:
                 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 s.settimeout(1.0)
                 s.connect(self.SOCK)
             except OSError:
-                if self._stop.wait(2.0): return          # collectd not up; retry
+                if s is not None:
+                    try: s.close()
+                    except OSError: pass
+                if stop.wait(2.0): return                # collectd not up; retry
                 continue
             buf = b""
             try:
-                while not self._stop.is_set():
+                while not stop.is_set():
                     try:
                         chunk = s.recv(4096)
                     except socket.timeout:
-                        continue                          # re-check _stop
-                    if not chunk:
-                        break                             # collectd closed us
+                        continue                          # re-check stop
+                    if not chunk or stop.is_set():
+                        break                             # collectd closed us or stopped
                     buf += chunk
                     while b"\n" in buf:
                         line, buf = buf.split(b"\n", 1)
@@ -207,7 +246,7 @@ class CellularSource(DataSource):
             finally:
                 try: s.close()
                 except OSError: pass
-            if self._stop.wait(1.0): return               # backoff before retry
+            if stop.wait(1.0): return                     # backoff before retry
 
     def _on_line(self, raw):
         try:
@@ -322,11 +361,19 @@ class EthernetSource(DataSource):
 class Widget:
     def __init__(self, app):
         self.app = app; self._inv = app.invalidate; self._subs = []
+        self._wire_gen = 0; self._cb_lock = threading.Lock()
     def _sub(self, key, setter):                        # subscribe + auto-invalidate on change
-        def cb(v): setter(v); self._inv()
+        gen = self._wire_gen
+        def cb(v):
+            with self._cb_lock:
+                if gen != self._wire_gen: return
+                setter(v)
+            self._inv()
         self._subs.append((key, cb)); self.app.subscribe(key, cb)
     def wire(self): pass
     def unwire(self):
+        with self._cb_lock:
+            self._wire_gen += 1
         for key, cb in self._subs: self.app.unsubscribe(key, cb)
         self._subs = []
     def animate(self): return False
@@ -899,6 +946,7 @@ class App:
         self.service = False                              # True when launched by the procd service
         self.paused = False                               # True while gl_screen owns the panel
         self._toggle_req = threading.Event()
+        self._page_lock = threading.RLock()
         self.settings = Settings()
         self.modal = None                                 # Confirm / About overlay, or None
         self.blanked = False; self._wokeup = False; self.last_touch = time.monotonic()
@@ -932,13 +980,14 @@ class App:
            would destroy the scroll position and the row under the user's finger. self.current is
            never set to None, so the render thread always sees a fully-built page — either the old
            one or the new one."""
-        for i, p in enumerate(self.pages):
-            if isinstance(p, MetricPage):
-                live = (p is self.current)
-                if live: p.unwire()                      # drop subscribers before adding new ones
-                self.pages[i] = type(p)(self)
-                if live:
-                    self.current = self.pages[i]; self.current.wire()
+        with self._page_lock:
+            for i, p in enumerate(self.pages):
+                if isinstance(p, MetricPage):
+                    live = (p is self.current)
+                    if live: p.unwire()                  # drop subscribers before adding new ones
+                    self.pages[i] = type(p)(self)
+                    if live:
+                        self.current = self.pages[i]; self.current.wire()
         self.wake.set()
 
     def _brightness(self):
@@ -1013,8 +1062,9 @@ class App:
             print("modem apply", skey, "failed:", e)
     def _reload_settings(self):
         # Re-read uci and apply the live-appliable settings. Called from SIGHUP
-        # (web-side config change) — brightness applies now; screen_timeout and
-        # default_page are read where used, so a reload just refreshes settings.
+        # (web-side config change) — brightness applies now; screen_timeout,
+        # stay_awake_charging and default_page are read where used, so a reload
+        # just refreshes settings.
         self.settings.load()
         if not self.blanked:
             self._set_brightness(self._brightness())
@@ -1116,9 +1166,13 @@ class App:
             self.stop.set()
 
     def show(self, i):
-        if self.current: self.current.unwire()
-        self.idx = i % len(self.pages)
-        self.current = self.pages[self.idx]; self.current.wire(); self.wake.set()
+        with self._page_lock:
+            idx = i % len(self.pages)
+            if self.current is not None and idx == self.idx and self.current is self.pages[idx]:
+                return
+            if self.current: self.current.unwire()
+            self.idx = idx
+            self.current = self.pages[self.idx]; self.current.wire(); self.wake.set()
 
     def _touch(self):
         try:

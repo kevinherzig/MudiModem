@@ -58,6 +58,46 @@ gui2gauge() { echo $(( ($1 * 10000 + GUI_B + GUI_M / 2) / GUI_M )); }
 
 log() { logger -t glbattlimit "$*"; }
 
+# nginx listen sockets (:80/:443) are inherited across fork and are not
+# FD_CLOEXEC. A watcher started from an nginx worker (the web UI's
+# set_battlimit path) keeps those sockets open, so a later nginx restart
+# fails with "Address in use". Close every descriptor above stderr before
+# this process stays resident. Keep 0-2. Prefer /proc; if it is missing,
+# close a bounded range so BusyBox ash still drops the inherited sockets.
+close_extra_fds() {
+    # Close inherited sockets only. BusyBox ash keeps the script open on an
+    # FD >= 3, so closing every descriptor above stderr would abort the script.
+    _cef_dir=
+    if [ -d /proc/self/fd ]; then
+        _cef_dir=/proc/self/fd
+    elif [ -d /dev/fd ]; then
+        _cef_dir=/dev/fd
+    elif [ -d "/proc/$$/fd" ]; then
+        _cef_dir=/proc/$$/fd
+    fi
+    if [ -n "$_cef_dir" ]; then
+        for _cef_f in "$_cef_dir"/*; do
+            [ -e "$_cef_f" ] || [ -L "$_cef_f" ] || continue
+            _cef_n=${_cef_f##*/}
+            case "$_cef_n" in
+                ''|*[!0-9]*) continue ;;
+            esac
+            [ "$_cef_n" -gt 2 ] || continue
+            [ -S "$_cef_f" ] || continue
+            eval "exec ${_cef_n}>&-" 2>/dev/null || true
+        done
+    else
+        _cef_n=3
+        while [ "$_cef_n" -le 255 ]; do
+            if [ -S "/dev/fd/$_cef_n" ] || [ -S "/proc/self/fd/$_cef_n" ]; then
+                eval "exec ${_cef_n}>&-" 2>/dev/null || true
+            fi
+            _cef_n=$((_cef_n + 1))
+        done
+    fi
+}
+close_extra_fds
+
 need() {
     for f in "$BAT/capacity" "$BAT/voltage_now" "$BAT/current_now" \
              "$CHG/online" "$PUMP/charge_en" "$BUCK/vreg"; do
@@ -238,7 +278,13 @@ case "$1" in
         exit 1
     fi
     echo "$l" > "$LIMF"
-    nohup "$0" _watch >/dev/null 2>&1 &
+    # Close inherited fds in the child before exec, and ignore HUP: the
+    # nginx worker that started us may exit while the watcher must stay.
+    (
+        close_extra_fds
+        trap '' HUP
+        exec "$0" _watch
+    ) </dev/null >/dev/null 2>&1 &
     sleep 2
     echo "Charge limit active: $l % gauge / ~$(gauge2gui $l) % GUI"
     echo "Currently: $(cap) % gauge / ~$(gauge2gui $(cap)) % GUI"

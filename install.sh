@@ -9,6 +9,43 @@
 # Env: MUDIMODEM_REF (branch/tag, default main), MUDIMODEM_BASE (override raw URL).
 set -eu
 
+# Self-update launches this from a helper that may still hold nginx listen
+# sockets inherited from the worker that started it. Drop extras here too so
+# a 1.9.1 -> 1.9.2 upgrade can restart nginx even if the old helper leaked.
+close_extra_fds() {
+    # Close inherited sockets only. BusyBox ash keeps the script open on an
+    # FD >= 3, so closing every descriptor above stderr would abort the script.
+    _cef_dir=
+    if [ -d /proc/self/fd ]; then
+        _cef_dir=/proc/self/fd
+    elif [ -d /dev/fd ]; then
+        _cef_dir=/dev/fd
+    elif [ -d "/proc/$$/fd" ]; then
+        _cef_dir=/proc/$$/fd
+    fi
+    if [ -n "$_cef_dir" ]; then
+        for _cef_f in "$_cef_dir"/*; do
+            [ -e "$_cef_f" ] || [ -L "$_cef_f" ] || continue
+            _cef_n=${_cef_f##*/}
+            case "$_cef_n" in
+                ''|*[!0-9]*) continue ;;
+            esac
+            [ "$_cef_n" -gt 2 ] || continue
+            [ -S "$_cef_f" ] || continue
+            eval "exec ${_cef_n}>&-" 2>/dev/null || true
+        done
+    else
+        _cef_n=3
+        while [ "$_cef_n" -le 255 ]; do
+            if [ -S "/dev/fd/$_cef_n" ] || [ -S "/proc/self/fd/$_cef_n" ]; then
+                eval "exec ${_cef_n}>&-" 2>/dev/null || true
+            fi
+            _cef_n=$((_cef_n + 1))
+        done
+    fi
+}
+close_extra_fds
+
 REF="${MUDIMODEM_REF:-main}"
 BASE="${MUDIMODEM_BASE:-https://raw.githubusercontent.com/kevinherzig/MudiModem/$REF}"
 
@@ -107,6 +144,12 @@ cp_install src/sbin/mudimodem-selfupdate /usr/sbin/mudimodem-selfupdate     0755
 cp_install src/sbin/mudimodem-toggle  /usr/sbin/mudimodem-toggle            0755
 cp_install src/validator/mudimodem.lua /usr/share/gl-validator.d/mudimodem.lua 0644
 cp_install src/rpc/mudimodem          /usr/lib/oui-httpd/rpc/mudimodem       0644
+# A watcher started from the web UI on 1.9.1 still holds nginx listen sockets.
+# Stop it before the restart below, or bind() fails with "Address in use".
+# The later battery block stops it again before replacing the binary.
+if [ -x /usr/bin/glbattlimit ]; then
+  /usr/bin/glbattlimit off 2>/dev/null || true
+fi
 # RESTART not reload: nginx caches the plugin per worker; reload leaves stale
 # workers serving -32601 for the new methods (§8). ~1s admin blip, no link touch.
 /etc/init.d/nginx restart 2>/dev/null || true

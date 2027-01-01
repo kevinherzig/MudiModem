@@ -7,6 +7,7 @@ import io
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -634,6 +635,30 @@ class TestScreenTimeoutOptions(unittest.TestCase):
             shipped = re.search(r"option screen_timeout '(\d+)'", fh.read()).group(1)
         self.assertEqual(shipped, mudi.Settings.DEFAULTS["screen_timeout"])
 
+
+class TestStayAwakeCharging(unittest.TestCase):
+    """stay_awake_charging defaults to 1 and is re-read on SIGHUP like the other
+    LCD settings. The web tab now exposes the toggle; the default must not move."""
+
+    def test_code_and_shipped_defaults_stay_on(self):
+        self.assertEqual(mudi.Settings.DEFAULTS["stay_awake_charging"], "1")
+        cfg = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                           "src", "lcd", "mudi.config")
+        with open(cfg) as fh:
+            shipped = re.search(r"option stay_awake_charging '(\d+)'", fh.read()).group(1)
+        self.assertEqual(shipped, "1")
+
+    def test_reload_rereads_stay_awake_charging(self):
+        a = mudi.MockApp()
+        a.blanked = False
+        a._set_brightness = lambda v: None
+        a._brightness = lambda: 90
+        def fake_load():
+            a.settings.vals["stay_awake_charging"] = "0"
+        a.settings.load = fake_load
+        mudi.App._reload_settings(a)
+        self.assertEqual(a.settings.get("stay_awake_charging"), "0")
+
     def test_none_is_last_and_disables_blanking(self):
         # "0" must stay in the list ("None") and must mean never-blank, not blank-immediately.
         self.assertEqual(list(mudi.SettingsPage.TIMEOUTS)[-1], "0")
@@ -900,6 +925,377 @@ class TestIdleWait(unittest.TestCase):
             branch = loop[loop.index("if self.%s:" % flag):][:200]
             self.assertIn("self._idle_wait(%s); first = True" % timeout, branch)
             self.assertNotIn("self.wake.wait(%s)" % timeout, branch)
+
+
+class TestDataSourceLifecycle(unittest.TestCase):
+    """A rapid unsubscribe -> subscribe bounce (1 -> 0 -> 1) must not clear the
+    previous thread's stop Event before that thread wakes up to observe it."""
+
+    def test_rapid_bounce_stops_old_polling_thread(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        class BlockingSource(mudi.DataSource):
+            provides = ("test.val",)
+            cadence = 0.05
+            name = "blocking"
+            def poll(self):
+                entered.set()
+                release.wait(2.0)
+
+        src = BlockingSource()
+        cb1 = lambda v: None
+        cb2 = lambda v: None
+        src.subscribe("test.val", cb1)
+        t1 = src._thread
+        self.assertTrue(entered.wait(2.0), "first thread never entered poll()")
+
+        # Bounce 1 -> 0 -> 1 while t1 is blocked inside poll(). With a shared
+        # _stop Event, the second subscribe cleared _stop before t1 checked it.
+        src.unsubscribe("test.val", cb1)
+        src.subscribe("test.val", cb2)
+        t2 = src._thread
+        self.assertIsNot(t1, t2)
+
+        release.set()
+        t1.join(timeout=2.0)
+        try:
+            self.assertFalse(t1.is_alive(), "old DataSource thread leaked across rapid bounce")
+            self.assertTrue(t2.is_alive(), "new DataSource thread should remain active")
+            self.assertIs(src._thread, t2, "retired wake must not replace the live worker")
+        finally:
+            src.unsubscribe("test.val", cb2)
+            t2.join(timeout=2.0)
+        self.assertFalse(t2.is_alive(), "new DataSource thread did not stop on unsubscribe")
+
+    def test_stale_thread_emit_cannot_overwrite_new_generation(self):
+        old_entered = threading.Event()
+        old_release = threading.Event()
+        new_emitted = threading.Event()
+        call_num = [0]
+
+        class RacingSource(mudi.DataSource):
+            provides = ("test.val",)
+            cadence = 0.05
+            name = "racing"
+            def poll(self):
+                call_num[0] += 1
+                if call_num[0] == 1:
+                    old_entered.set()
+                    old_release.wait(2.0)
+                    self._emit("test.val", 1)            # stale value from superseded thread
+                else:
+                    self._emit("test.val", 2)            # fresh value from new thread
+                    new_emitted.set()
+
+        src = RacingSource()
+        seen1, seen2 = [], []
+        src.subscribe("test.val", seen1.append)
+        t1 = src._thread
+        self.assertTrue(old_entered.wait(2.0))
+
+        src.unsubscribe("test.val", seen1.append)
+        src.subscribe("test.val", seen2.append)
+        t2 = src._thread
+        self.assertTrue(new_emitted.wait(2.0))
+
+        old_release.set()
+        t1.join(timeout=2.0)
+        try:
+            self.assertFalse(t1.is_alive())
+            self.assertEqual(seen2, [2], "stale thread must not deliver old value to new subscriber")
+            self.assertEqual(src._last.get("test.val"), 2)
+        finally:
+            src.unsubscribe("test.val", seen2.append)
+            t2.join(timeout=2.0)
+
+    def test_stale_widget_callback_after_unwire_is_ignored(self):
+        # Exact repro of a stale callback captured before unwire() resuming
+        # after the same page/widget has been re-wired and updated with fresh data.
+        a = mudi.App([])
+        p = mudi.SignalPage(a)
+        gauge = only(p, mudi.Gauge)
+        captured = []
+        orig_sub = a.subscribe
+        def spy_sub(key, cb):
+            if key == "signal.rsrp":
+                captured.append(cb)
+            orig_sub(key, cb)
+        a.subscribe = spy_sub
+
+        p.wire()
+        old_cbs = list(captured)
+        captured.clear()
+        p.unwire()
+        p.wire()
+        new_cbs = list(captured)
+
+        for cb in new_cbs:
+            cb(-80)
+        self.assertEqual(gauge.value, -80)
+        self.assertEqual(gauge.hist[-1], -80)
+        for cb in old_cbs:                               # stale callbacks from wire #1
+            cb(-110)
+        self.assertEqual(gauge.value, -80, "stale callback after unwire must not overwrite widget")
+        self.assertEqual(gauge.hist[-1], -80, "stale callback after unwire must not pollute history")
+        p.unwire()
+
+    def test_delayed_subscribe_replay_cannot_overwrite_newer_emit(self):
+        # Prime a cached value (-110), start subscribe() so it snapshots -110,
+        # let a live _emit(-80) run before replay enters _deliver, and assert
+        # the delayed replay of -110 is suppressed instead of overwriting -80.
+        pause_replay = threading.Event()
+        resume_replay = threading.Event()
+        sub_tid = [None]
+
+        class GatedDeliver:
+            def __init__(self):
+                self._l = threading.Lock()
+            def __enter__(self):
+                if threading.get_ident() == sub_tid[0]:
+                    pause_replay.set()
+                    resume_replay.wait(2.0)
+                self._l.acquire()
+            def __exit__(self, *a):
+                self._l.release()
+
+        class PassiveSource(mudi.DataSource):
+            provides = ("test.val",)
+            cadence = 0.2
+            name = "passive"
+            def _wake(self, stop_evt=None): pass         # keep test deterministic
+            def poll(self): pass
+
+        src = PassiveSource()
+        src._deliver = GatedDeliver()
+        src._emit("test.val", -110)
+
+        seen = []
+        def do_sub():
+            sub_tid[0] = threading.get_ident()
+            src.subscribe("test.val", seen.append)
+
+        t = threading.Thread(target=do_sub)
+        t.start()
+        self.assertTrue(pause_replay.wait(2.0))
+        src._emit("test.val", -80)                       # fresher value delivered while replay paused
+        resume_replay.set()
+        t.join(timeout=2.0)
+        self.assertEqual(seen, [-80], "delayed subscribe replay must not overwrite fresher emit")
+
+    def test_cellular_source_survives_socket_creation_oserror(self):
+        d = tempfile.mkdtemp(prefix="mm-emfile-", dir="/tmp")
+        sock_path = os.path.join(d, "c.sock")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(4)
+        srv.settimeout(4.0)
+        real_socket = mudi.socket.socket
+        attempts = [0]
+        def flaky_socket(*a, **k):
+            attempts[0] += 1
+            if attempts[0] == 1:
+                raise OSError(24, "Too many open files")
+            return real_socket(*a, **k)
+
+        src = mudi.CellularSource(sock=sock_path)
+        conn = None
+        cb = lambda v: None
+        try:
+            mudi.socket.socket = flaky_socket
+            src.subscribe("signal.rsrp", cb)
+            t = src._thread
+            conn = srv.accept()[0]                       # proves thread survived EMFILE and retried
+            self.assertTrue(t.is_alive())
+            self.assertGreaterEqual(attempts[0], 2)
+            src.unsubscribe("signal.rsrp", cb)
+            t.join(timeout=2.5)
+            self.assertFalse(t.is_alive())
+        finally:
+            mudi.socket.socket = real_socket
+            if conn is not None:
+                try: conn.close()
+                except OSError: pass
+            try: srv.close()
+            except OSError: pass
+            try: os.unlink(sock_path)
+            except OSError: pass
+            try: os.rmdir(d)
+            except OSError: pass
+
+    def test_cellular_source_rapid_bounce_closes_old_sockets_and_threads(self):
+        # Keep the Unix socket path short for macOS/Linux sun_path limits.
+        d = tempfile.mkdtemp(prefix="mm-sock-", dir="/tmp")
+        sock_path = os.path.join(d, "c.sock")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(8)
+        srv.settimeout(2.0)
+        conns = []
+        threads = []
+        src = mudi.CellularSource(sock=sock_path)
+        try:
+            cb = lambda v: None
+            src.subscribe("signal.rsrp", cb)
+            conns.append(srv.accept()[0])
+            threads.append(src._thread)
+
+            # Rapidly bounce 1 -> 0 -> 1 three times while each previous thread
+            # is blocked in s.recv(4096) with its 1s timeout.
+            for _ in range(3):
+                src.unsubscribe("signal.rsrp", cb)
+                src.subscribe("signal.rsrp", cb)
+                conns.append(srv.accept()[0])
+                threads.append(src._thread)
+
+            # Every superseded thread must exit and close its AF_UNIX socket.
+            for old_t, old_c in zip(threads[:-1], conns[:-1]):
+                old_t.join(timeout=2.5)
+                self.assertFalse(old_t.is_alive(), "old CellularSource thread leaked")
+                old_c.settimeout(1.0)
+                self.assertEqual(old_c.recv(1), b"", "old CellularSource socket was not closed")
+
+            # Tear down the active subscriber too.
+            src.unsubscribe("signal.rsrp", cb)
+            threads[-1].join(timeout=2.5)
+            self.assertFalse(threads[-1].is_alive(), "final CellularSource thread did not stop")
+            conns[-1].settimeout(1.0)
+            self.assertEqual(conns[-1].recv(1), b"", "final CellularSource socket was not closed")
+        finally:
+            for c in conns:
+                try: c.close()
+                except OSError: pass
+            try: srv.close()
+            except OSError: pass
+            try: os.unlink(sock_path)
+            except OSError: pass
+            try: os.rmdir(d)
+            except OSError: pass
+
+
+class TestShowSamePageNoOp(unittest.TestCase):
+    """App.show(i) must be a no-op when the wrapped target index is already mounted,
+    so swiping on a single-page UI does not churn unwire()/wire() or restart sources."""
+
+    def _spy_page(self, app):
+        class SpyPage(mudi.Page):
+            def __init__(self, app):
+                super().__init__(app)
+                self.wires = 0
+                self.unwires = 0
+            def wire(self):
+                self.wires += 1
+            def unwire(self):
+                self.unwires += 1
+        return SpyPage(app)
+
+    def test_single_page_swipe_is_a_noop(self):
+        a = mudi.MockApp()
+        p = self._spy_page(a)
+        a.pages = [p]
+        a.show(0)
+        self.assertEqual((p.wires, p.unwires), (1, 0))
+        a.wake.clear()
+
+        a.show(a.idx + 1)
+        a.show(a.idx - 1)
+        self.assertEqual((p.wires, p.unwires), (1, 0))
+        self.assertFalse(a.wake.is_set())
+
+    def test_multipage_same_index_is_a_noop_and_other_index_switches(self):
+        a = mudi.MockApp()
+        p0, p1 = self._spy_page(a), self._spy_page(a)
+        a.pages = [p0, p1]
+        a.show(0)
+        self.assertEqual((p0.wires, p0.unwires, p1.wires, p1.unwires), (1, 0, 0, 0))
+
+        a.show(0)
+        a.show(2)                                        # wraps to 0
+        self.assertEqual((p0.wires, p0.unwires, p1.wires, p1.unwires), (1, 0, 0, 0))
+
+        a.show(1)
+        self.assertEqual((p0.wires, p0.unwires, p1.wires, p1.unwires), (1, 1, 1, 0))
+        a.show(1)
+        self.assertEqual((p0.wires, p0.unwires, p1.wires, p1.unwires), (1, 1, 1, 0))
+
+    def test_single_page_swipe_does_not_restart_datasource(self):
+        class QuietSource(mudi.DataSource):
+            provides = ("signal.rsrp",)
+            cadence = 0.2
+            name = "quiet"
+            def __init__(self):
+                super().__init__()
+                self.wakes = 0
+            def _wake(self, *a, **k):
+                self.wakes += 1
+                super()._wake(*a, **k)
+            def poll(self):
+                pass
+
+        src = QuietSource()
+        a = mudi.App([src])
+        a.pages = [mudi.SignalPage(a)]
+        a.show(0)
+        t0 = src._thread
+        try:
+            for delta in (1, -1, 1, -1):
+                a.show(a.idx + delta)
+            self.assertEqual(src.wakes, 1)
+            self.assertIs(src._thread, t0)
+        finally:
+            a.current.unwire()
+            t0.join(timeout=2.0)
+
+    def test_concurrent_show_calls_never_leak_subscriptions(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        class SlowWakeSource(mudi.DataSource):
+            cadence = 0.2
+            def __init__(self, name, provides, pause=False):
+                super().__init__()
+                self.name = name
+                self.provides = provides
+                self._pause = pause
+            def _wake(self, stop_evt=None):
+                if self._pause:
+                    entered.set()
+                    release.wait(2.0)
+                super()._wake(stop_evt)
+            def poll(self):
+                pass
+
+        cell = SlowWakeSource("cell", ("signal.rsrp", "signal.rsrq", "signal.sinr",
+                                       "signal.level", "cell.id", "cell.band",
+                                       "cell.freq", "cell.bw", "net.mode",
+                                       "sim.carrier", "sim.slot"))
+        wifi = SlowWakeSource("wifi", ("wifi.signal", "wifi.level", "wifi.ssid",
+                                       "wifi.band", "wifi.rate", "wifi.chan",
+                                       "wifi.freq", "wifi.width", "wifi.ap",
+                                       "wifi.clients", "wifi.mode"), pause=True)
+        sys_src = SlowWakeSource("sys", ("batt.pct", "batt.level", "batt.state",
+                                         "batt.temp", "sys.cputemp", "sys.load",
+                                         "sys.ram", "sys.free", "sys.uptime"))
+        a = mudi.App([cell, wifi, sys_src])
+        a.pages = [mudi.SignalPage(a), mudi.WifiPage(a), mudi.SystemPage(a)]
+        a.show(0)
+
+        t1 = threading.Thread(target=a.show, args=(1,))
+        t2 = threading.Thread(target=a.show, args=(2,))
+        t1.start()
+        self.assertTrue(entered.wait(2.0))
+        t2.start()
+        time.sleep(0.05)
+        release.set()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+
+        a.current.unwire()
+        for src in (cell, wifi, sys_src):
+            self.assertEqual(src._count, 0, "%s leaked %d subscriptions" % (src.name, src._count))
+            if src._thread is not None:
+                src._thread.join(timeout=2.0)
+                self.assertFalse(src._thread.is_alive(), "%s worker still alive" % src.name)
 
 
 if __name__ == "__main__":

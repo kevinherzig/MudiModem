@@ -10,6 +10,43 @@
 # The install URL is a FIXED constant — no RPC argument reaches this shell.
 set -u
 
+# The RPC backend starts this from an nginx worker. Listen sockets are not
+# FD_CLOEXEC, and install.sh restarts nginx while this process is still
+# running — inherited :80/:443 would make that bind fail.
+close_extra_fds() {
+    # Close inherited sockets only. BusyBox ash keeps the script open on an
+    # FD >= 3, so closing every descriptor above stderr would abort the script.
+    _cef_dir=
+    if [ -d /proc/self/fd ]; then
+        _cef_dir=/proc/self/fd
+    elif [ -d /dev/fd ]; then
+        _cef_dir=/dev/fd
+    elif [ -d "/proc/$$/fd" ]; then
+        _cef_dir=/proc/$$/fd
+    fi
+    if [ -n "$_cef_dir" ]; then
+        for _cef_f in "$_cef_dir"/*; do
+            [ -e "$_cef_f" ] || [ -L "$_cef_f" ] || continue
+            _cef_n=${_cef_f##*/}
+            case "$_cef_n" in
+                ''|*[!0-9]*) continue ;;
+            esac
+            [ "$_cef_n" -gt 2 ] || continue
+            [ -S "$_cef_f" ] || continue
+            eval "exec ${_cef_n}>&-" 2>/dev/null || true
+        done
+    else
+        _cef_n=3
+        while [ "$_cef_n" -le 255 ]; do
+            if [ -S "/dev/fd/$_cef_n" ] || [ -S "/proc/self/fd/$_cef_n" ]; then
+                eval "exec ${_cef_n}>&-" 2>/dev/null || true
+            fi
+            _cef_n=$((_cef_n + 1))
+        done
+    fi
+}
+close_extra_fds
+
 LOCK="${MUDIMODEM_UPDATE_LOCK:-/etc/mudimodem/update.lock.d}"
 RESULT="${MUDIMODEM_UPDATE_RESULT:-/etc/mudimodem/update-result.json}"
 LOG="${MUDIMODEM_UPDATE_LOG:-/var/log/mudimodem-update.log}"

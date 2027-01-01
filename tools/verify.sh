@@ -51,6 +51,8 @@ sh test/uninstall-toggles.test.sh
 sh test/test_install_wiring.sh
 sh test/install-order.test.sh
 sh test/lcd-hup.test.sh
+sh test/lcd-running.test.sh
+sh test/nginx-fds.test.sh
 echo "   local tests ok"
 
 echo "1. files present"

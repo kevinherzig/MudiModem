@@ -132,8 +132,10 @@ MudiModem can also take over the Mudi's **front LCD** with its own cellular stat
 default** and changes nothing until you tick the box.
 
 From this tab: enable or disable the panel, set **brightness**, set the **screen timeout** (30 s
-through 60 m, or never), and choose the **default page**. Status shows whether the renderer is
-currently running.
+through 60 m, or never), and choose whether the panel **stays awake while charging**. While the
+router is on USB-C power, that stay-awake setting overrides Screen timeout. The front panel
+currently shows only the Signal page, so there is no Default page selector. Status shows whether
+the renderer is currently running.
 
 Enabling it takes the panel over from GL's stock screen — **long-press the panel (~1.6 s) to toggle
 back and forth** at any time (GL's screen is reloaded from scratch, so give it a couple of seconds to
