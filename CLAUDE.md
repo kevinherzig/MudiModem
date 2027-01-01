@@ -1003,3 +1003,16 @@ MudiModem/
   brightness change made during startup was applied.
   ⚠️ install.sh and the self-update do not restart a running renderer: an enabled LCD keeps the
   old code until it is switched off and on in the LCD tab, or the box reboots.
+- ✅ **1.9.2: nginx FD leak, LCD tab fixes, stay-awake toggle (#25, #24, supersedes #26).**
+  Enabling the charge limit from the web UI started `glbattlimit _watch` from an nginx worker.
+  Listen sockets are not FD_CLOEXEC, and the watcher only redirected 0–2, so a later nginx
+  restart (including self-update) failed with `Address in use`. `glbattlimit`, the self-update
+  helper, the revert watchdog, the toggle helper, the speedtest runner, and `install.sh` now
+  close inherited FDs ≥ 3 (`/proc/self/fd`, with a 3–255 fallback). `install.sh` stops a
+  running watcher **before** the nginx restart so a 1.9.1 UI-started watcher cannot block the
+  upgrade. LCD: cherry-picked kevinplus66's #26 (pgrep self-match, start/stop poll, DataSource
+  leaks) and kept both LCD init services independent if one start fails. LCD Display tab hides
+  Default page in single-page mode and adds **Stay awake while charging** (`stay_awake_charging`,
+  default still 1) via `get_lcd`/`set_lcd` and the existing SIGHUP reload.
+  Tests: `test/nginx-fds.test.sh`, `test/lcd-running.test.sh`, LCD/chunk tests. Not confirmed
+  on hardware.
