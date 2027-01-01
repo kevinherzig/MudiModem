@@ -152,6 +152,8 @@ fi
 if [ -f src/rpc/mudimodem ]; then
   ssh -o BatchMode=yes "root@$HOST" 'cat > /usr/lib/oui-httpd/rpc/mudimodem' \
     < src/rpc/mudimodem
+  # A 1.9.1 watcher started from the web UI still holds nginx listen sockets.
+  ssh -o BatchMode=yes "root@$HOST" '[ -x /usr/bin/glbattlimit ] && /usr/bin/glbattlimit off || true' 2>/dev/null || true
   ssh -o BatchMode=yes "root@$HOST" '/etc/init.d/nginx restart' 2>/dev/null || true
   echo "backend deployed + nginx restarted"
 fi

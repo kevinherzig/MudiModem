@@ -15,10 +15,52 @@ Design doc: docs/superpowers/specs/2026-07-20-speedtest-tab-design.md
 import fcntl
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+
+
+def close_extra_fds():
+    """Drop inherited descriptors above stderr.
+
+    The RPC backend starts a manual test detached from an nginx worker. Listen
+    sockets on this firmware are not FD_CLOEXEC, so a 10-20 s test would
+    otherwise keep :80/:443 bound across an nginx restart. Prefer /proc; if it
+    is missing, close a bounded range.
+    """
+    try:
+        names = os.listdir("/proc/self/fd")
+    except OSError:
+        names = None
+    if names is not None:
+        for name in names:
+            try:
+                fd = int(name)
+            except ValueError:
+                continue
+            if fd <= 2:
+                continue
+            try:
+                if stat.S_ISSOCK(os.fstat(fd).st_mode):
+                    os.close(fd)
+            except OSError:
+                pass
+        return
+    try:
+        import resource
+        maxfd = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    except Exception:
+        maxfd = 256
+    if maxfd < 3 or maxfd > 4096:
+        maxfd = 4096
+    for fd in range(3, maxfd):
+        try:
+            if stat.S_ISSOCK(os.fstat(fd).st_mode):
+                os.close(fd)
+        except OSError:
+            pass
 
 DOWN_URL = os.environ.get("MUDIMODEM_ST_DOWN_URL", "https://speed.cloudflare.com/__down")
 UP_URL = os.environ.get("MUDIMODEM_ST_UP_URL", "https://speed.cloudflare.com/__up")
@@ -396,4 +438,5 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    close_extra_fds()
     sys.exit(main(sys.argv[1:]))

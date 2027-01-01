@@ -635,6 +635,30 @@ class TestScreenTimeoutOptions(unittest.TestCase):
             shipped = re.search(r"option screen_timeout '(\d+)'", fh.read()).group(1)
         self.assertEqual(shipped, mudi.Settings.DEFAULTS["screen_timeout"])
 
+
+class TestStayAwakeCharging(unittest.TestCase):
+    """stay_awake_charging defaults to 1 and is re-read on SIGHUP like the other
+    LCD settings. The web tab now exposes the toggle; the default must not move."""
+
+    def test_code_and_shipped_defaults_stay_on(self):
+        self.assertEqual(mudi.Settings.DEFAULTS["stay_awake_charging"], "1")
+        cfg = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                           "src", "lcd", "mudi.config")
+        with open(cfg) as fh:
+            shipped = re.search(r"option stay_awake_charging '(\d+)'", fh.read()).group(1)
+        self.assertEqual(shipped, "1")
+
+    def test_reload_rereads_stay_awake_charging(self):
+        a = mudi.MockApp()
+        a.blanked = False
+        a._set_brightness = lambda v: None
+        a._brightness = lambda: 90
+        def fake_load():
+            a.settings.vals["stay_awake_charging"] = "0"
+        a.settings.load = fake_load
+        mudi.App._reload_settings(a)
+        self.assertEqual(a.settings.get("stay_awake_charging"), "0")
+
     def test_none_is_last_and_disables_blanking(self):
         # "0" must stay in the list ("None") and must mean never-blank, not blank-immediately.
         self.assertEqual(list(mudi.SettingsPage.TIMEOUTS)[-1], "0")
@@ -938,6 +962,7 @@ class TestDataSourceLifecycle(unittest.TestCase):
         try:
             self.assertFalse(t1.is_alive(), "old DataSource thread leaked across rapid bounce")
             self.assertTrue(t2.is_alive(), "new DataSource thread should remain active")
+            self.assertIs(src._thread, t2, "retired wake must not replace the live worker")
         finally:
             src.unsubscribe("test.val", cb2)
             t2.join(timeout=2.0)

@@ -1374,19 +1374,38 @@ module.exports = {
             }))
           ])
         ]));
-        var PG = [["0", "Signal"], ["1", "WiFi"], ["2", "System"], ["3", "Ethernet"]];
         kids.push(h("div", { staticClass: "mm-kv" }, [
-          h("span", { staticClass: "mm-k" }, "Default page"),
-          h("span", { staticClass: "mm-v" }, [
-            h("select", {
-              attrs: { disabled: !lc.enabled || !!self.lcdBusy },
-              on: { change: function (e) { self.applyLcd({ default_page: Number(e.target.value) }); } }
-            }, PG.map(function (o) {
-              return h("option",
-                { attrs: { value: o[0], selected: String(lc.default_page) === o[0] } }, o[1]);
-            }))
+          h("label", { staticClass: "mm-k" }, [
+            h("input", {
+              attrs: { type: "checkbox", disabled: !lc.enabled || !!self.lcdBusy },
+              domProps: { checked: lc.stay_awake_charging !== false },
+              on: { change: function (e) {
+                self.applyLcd({ stay_awake_charging: !!(e.target && e.target.checked) });
+              } }
+            }),
+            " Stay awake while charging"
           ])
         ]));
+        kids.push(h("div", { staticClass: "mm-note" },
+          "While the router is charging, this keeps the panel on and overrides Screen timeout."));
+        if (lc.single_page === false) {
+          var PG = [["0", "Signal"], ["1", "WiFi"], ["2", "System"], ["3", "Ethernet"]];
+          kids.push(h("div", { staticClass: "mm-kv" }, [
+            h("span", { staticClass: "mm-k" }, "Default page"),
+            h("span", { staticClass: "mm-v" }, [
+              h("select", {
+                attrs: { disabled: !lc.enabled || !!self.lcdBusy },
+                on: { change: function (e) { self.applyLcd({ default_page: Number(e.target.value) }); } }
+              }, PG.map(function (o) {
+                return h("option",
+                  { attrs: { value: o[0], selected: String(lc.default_page) === o[0] } }, o[1]);
+              }))
+            ])
+          ]));
+        } else {
+          kids.push(h("div", { staticClass: "mm-note" },
+            "The front panel currently shows only the Signal page, so Default page has no effect."));
+        }
         var stText = self.lcdPollTarget === true ? "Starting…"
           : (self.lcdPollTarget === false ? "Stopping…"
             : (lc.running ? "Running" : "Stopped"));

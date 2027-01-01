@@ -1661,6 +1661,7 @@ end
 local function snapshot_lcd(err_msg)
   local out = { available = false, enabled = false, running = false,
                 brightness = 90, screen_timeout = 600, default_page = 0,
+                stay_awake_charging = true, single_page = true,
                 error = nil }
   if not lcd_available() then
     out.error = "no front panel on this device"
@@ -1672,6 +1673,12 @@ local function snapshot_lcd(err_msg)
   out.brightness = tonumber(uci_get("mudi.main.brightness")) or 90
   out.screen_timeout = tonumber(uci_get("mudi.main.screen_timeout")) or 600
   out.default_page = tonumber(uci_get("mudi.main.default_page")) or 0
+  -- Shipped default is 1. A missing option must not look like "off".
+  local sac = uci_get("mudi.main.stay_awake_charging")
+  out.stay_awake_charging = not (sac == "0")
+  -- lcd_pages() currently mounts only SignalPage. The web tab hides the
+  -- Default page selector while this is true.
+  out.single_page = true
   if err_msg then out.error = err_msg end
   return out
 end
@@ -1721,8 +1728,21 @@ function M.set_lcd(args)
   if dp and dp == math.floor(dp) and dp >= 0 and dp <= 3 then
     if not uci_set_main("default_page", dp) then err = err or "failed to save default_page" end
   end
+  -- Boolean from the LCD tab, or 0/1. Default stays 1 when the option is absent.
+  if type(args.stay_awake_charging) == "boolean" then
+    if not uci_set_main("stay_awake_charging", args.stay_awake_charging and 1 or 0) then
+      err = err or "failed to save stay_awake_charging"
+    end
+  else
+    local sac = tonumber(args.stay_awake_charging)
+    if sac == 0 or sac == 1 then
+      if not uci_set_main("stay_awake_charging", sac) then
+        err = err or "failed to save stay_awake_charging"
+      end
+    end
+  end
 
-  -- Nudge a running renderer to re-read uci (brightness/timeout live).
+  -- Nudge a running renderer to re-read uci (brightness/timeout/stay-awake live).
   -- GL's BusyBox has pgrep and kill but no pkill. "mudi[.]py" matches the
   -- renderer's command line but not this shell's own (it contains "[.]").
   os.execute("for p in $(pgrep -f '/usr/bin/mudi[.]py'); do kill -HUP $p; done >/dev/null 2>&1")
@@ -1732,17 +1752,27 @@ function M.set_lcd(args)
       err = err or "failed to save start_on_boot"
     end
     if args.enabled then
-      if not shell_ok("/etc/init.d/mudi enable 2>/dev/null && /etc/init.d/mudi-watch enable 2>/dev/null") then
+      -- Run both services even if one fails: a watch-start error must not
+      -- skip the renderer, which is what the previous ';' form guaranteed.
+      local en_mudi = shell_ok("/etc/init.d/mudi enable 2>/dev/null")
+      local en_watch = shell_ok("/etc/init.d/mudi-watch enable 2>/dev/null")
+      if not (en_mudi and en_watch) then
         err = err or "failed to enable LCD service"
       end
-      if not shell_ok("/etc/init.d/mudi-watch start 2>/dev/null && /etc/init.d/mudi start 2>/dev/null") then
+      local st_watch = shell_ok("/etc/init.d/mudi-watch start 2>/dev/null")
+      local st_mudi = shell_ok("/etc/init.d/mudi start 2>/dev/null")
+      if not (st_watch and st_mudi) then
         err = err or "failed to start LCD service"
       end
     else
-      if not shell_ok("/etc/init.d/mudi stop 2>/dev/null && /etc/init.d/mudi-watch stop 2>/dev/null") then
+      local sp_mudi = shell_ok("/etc/init.d/mudi stop 2>/dev/null")
+      local sp_watch = shell_ok("/etc/init.d/mudi-watch stop 2>/dev/null")
+      if not (sp_mudi and sp_watch) then
         err = err or "failed to stop LCD service"
       end
-      if not shell_ok("/etc/init.d/mudi disable 2>/dev/null && /etc/init.d/mudi-watch disable 2>/dev/null") then
+      local ds_mudi = shell_ok("/etc/init.d/mudi disable 2>/dev/null")
+      local ds_watch = shell_ok("/etc/init.d/mudi-watch disable 2>/dev/null")
+      if not (ds_mudi and ds_watch) then
         err = err or "failed to disable LCD service"
       end
     end

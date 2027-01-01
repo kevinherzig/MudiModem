@@ -2183,11 +2183,14 @@ test('config tab: device_info retries on a later tab open after a first failure'
 // ---------------------------------------------------------------------------
 
 const LCD_OFF = { available: true, enabled: false, running: false,
-  brightness: 90, screen_timeout: 600, default_page: 0, error: null };
+  brightness: 90, screen_timeout: 600, default_page: 0,
+  stay_awake_charging: true, single_page: true, error: null };
 const LCD_ON = { available: true, enabled: true, running: true,
-  brightness: 80, screen_timeout: 300, default_page: 1, error: null };
+  brightness: 80, screen_timeout: 300, default_page: 1,
+  stay_awake_charging: true, single_page: true, error: null };
 const LCD_NA = { available: false, enabled: false, running: false,
-  brightness: 90, screen_timeout: 600, default_page: 0, error: "no front panel on this device" };
+  brightness: 90, screen_timeout: 600, default_page: 0,
+  stay_awake_charging: true, single_page: true, error: "no front panel on this device" };
 
 test('bands tab: Reset to default stages AUTO + all permitted bands and sends them', async () => {
   const calls = stubRpc([{ window: 60, applied: {} }]);
@@ -2349,7 +2352,12 @@ test('lcd tab: enabled renders controls + Running status', () => {
   assert.match(txt, /Show status on the front LCD/, 'enable label');
   assert.match(txt, /Brightness/, 'brightness row');
   assert.match(txt, /Screen timeout/, 'timeout row');
-  assert.match(txt, /Default page/, 'default page row');
+  assert.match(txt, /Stay awake while charging/, 'stay-awake toggle');
+  assert.match(txt, /overrides Screen timeout/, 'stay-awake overrides timeout');
+  const pageSelect = nodes.find((n) => n.tag === 'select' &&
+    walk(n).some((c) => c.tag === 'option' && textOf(c) === 'WiFi'));
+  assert.equal(pageSelect, undefined, 'default page selector hidden in single-page mode');
+  assert.match(txt, /only the Signal page/, 'single-page hint');
   assert.match(txt, /Running/, 'status Running');
   // knobs enabled when lc.enabled
   const num = nodes.find((n) => n.tag === 'input' && (n.data.attrs || {}).type === 'number');
@@ -2595,6 +2603,24 @@ test('delayed fetchLcd cannot overwrite a converged startup poll', async () => {
     global.clearTimeout = origClearTimeout;
     global.window = origWin;
   }
+});
+
+test('lcd tab: stay-awake toggle posts set_lcd and multi-page restores Default page', async () => {
+  const calls = stubRpc([Object.assign({}, LCD_ON, { stay_awake_charging: false })]);
+  try {
+    const vm = makeVm(loadChunk(), LIVE);
+    vm.lcd = Object.assign({}, LCD_ON);
+    await vm.applyLcd({ stay_awake_charging: false });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].params[2], 'set_lcd');
+    assert.deepEqual(calls[0].params[3], { stay_awake_charging: false });
+    assert.equal(vm.lcd.stay_awake_charging, false);
+
+    vm.lcd = Object.assign({}, LCD_ON, { single_page: false, default_page: 2 });
+    const txt = textOf(vm.renderLcd(h));
+    assert.match(txt, /Default page/, 'selector returns when more than one page is mounted');
+    assert.doesNotMatch(txt, /only the Signal page/, 'single-page hint hidden in multi-page mode');
+  } finally { unstubRpc(); }
 });
 
 test('the Battery tab exists in the tab bar', () => {

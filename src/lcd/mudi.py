@@ -123,9 +123,17 @@ class DataSource:
         if stop_evt is None:
             stop_evt = threading.Event()
             self._stop = stop_evt
+        # A bounce can retire this event before the starter thread reaches here.
+        # Starting anyway would leave a worker that exits immediately, and
+        # overwriting self._thread would hide the live successor.
+        if stop_evt.is_set():
+            return
         t = threading.Thread(target=self._run, args=(stop_evt,), name=self.name, daemon=True)
         t._ds_stop = stop_evt
-        self._thread = t
+        with self._lock:
+            if self._stop is not stop_evt or stop_evt.is_set():
+                return
+            self._thread = t
         t.start()
 
     def _run(self, stop):
@@ -1054,8 +1062,9 @@ class App:
             print("modem apply", skey, "failed:", e)
     def _reload_settings(self):
         # Re-read uci and apply the live-appliable settings. Called from SIGHUP
-        # (web-side config change) — brightness applies now; screen_timeout and
-        # default_page are read where used, so a reload just refreshes settings.
+        # (web-side config change) — brightness applies now; screen_timeout,
+        # stay_awake_charging and default_page are read where used, so a reload
+        # just refreshes settings.
         self.settings.load()
         if not self.blanked:
             self._set_brightness(self._brightness())
